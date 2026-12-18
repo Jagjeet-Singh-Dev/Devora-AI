@@ -29,6 +29,7 @@ devora                 start a chat
 devora resume [id]     continue a session
 devora sessions        list sessions
 devora index           update the search index
+devora index status    show what is indexed and what changed since
 devora rules init      draft starter rule files
 devora rules list      show which rules apply (optionally: list <files>)
 devora vault set|list|remove

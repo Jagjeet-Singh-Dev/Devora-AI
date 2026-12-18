@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 const SECRET_NAMES = [
-  /^\.env/i, /\.(pem|key|p12|pfx|keystore|jks)$/i, /^id_(rsa|dsa|ecdsa|ed25519)/i,
+  /^\.env/i, /\.env$/i, /\.(pem|key|p12|pfx|keystore|jks|ppk|gpg|asc)$/i, /^service[-_]?account.*\.json$/i, /^id_(rsa|dsa|ecdsa|ed25519)/i,
   /^auth\.json$/i, /^\.credentials\.json$/i, /^credentials(\.|$)/i, /^secrets?\.(json|ya?ml|php|ini|toml)$/i,
   /^wp-config\.php$/i, /^\.(npmrc|netrc|htpasswd|pgpass)$/i,
 ];

@@ -15,6 +15,7 @@ import { loadConfig, repoDir } from '../../src/config.js';
 import { savePolicy } from '../../src/harness/commands.js';
 import type { Deps } from '../../src/orchestrator/context.js';
 import { runTask } from '../../src/orchestrator/pipeline.js';
+import { ollamaEmbedder } from '../../src/rag/embed.js';
 import { RepoIndex } from '../../src/rag/index.js';
 import { renderRuleFile, writeRuleFile } from '../../src/rulebook/index.js';
 import { Store } from '../../src/store/db.js';
@@ -87,7 +88,7 @@ ui.show = (title, body) => console.log(`\n== ${title}\n${body}`);
 const store = new Store();
 const deps: Deps = {
   config, store, ui, run, root, repoDir: dir, repoId: 'planted-bug',
-  index: new RepoIndex(root, path.join(dir, 'index.db')), secret: () => undefined,
+  index: new RepoIndex(root, path.join(dir, 'index'), ollamaEmbedder(config), config.embeddingModel), secret: () => undefined,
 };
 
 await runTask(deps, store.createSession(root), 'Add order counts per customer for the dashboard.');

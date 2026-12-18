@@ -7,28 +7,17 @@ import { repoFiles } from '../rag/index.js';
 import {
   DRAFT_REQUEST, findModules, GLOBAL_FILE, renderRuleFile, writeRuleFile,
 } from '../rulebook/index.js';
-import { summarizer, type Deps, type Task } from './context.js';
+import type { Deps, Task } from './context.js';
 
-export const toolContext = (deps: Deps): ToolContext => ({ root: deps.root, index: deps.index, embed: deps.embed });
+export const toolContext = (deps: Deps): ToolContext => ({ root: deps.root, index: deps.index });
 
-export async function refreshIndex(task: Task): Promise<void> {
-  const { deps } = task;
-  const { index, ui } = deps;
-  const first = index.isEmpty();
-  let summarize: boolean = true;
-  if (first) {
-    const { changed } = index.stale();
-    summarize = await task.approve('index',
-      `First index of this repo: ${changed.length} files. Summarize them with Haiku (up to $${deps.config.indexBudgetUsd})? "No" indexes without summaries.`);
-  }
-  const limit = first ? deps.config.indexBudgetUsd : Math.max(0, task.budget.remaining);
-  const onCost = first ? undefined : (usd: number) => (task.budget.spent += usd);
-  const result = await index.update({
-    summarize: summarize ? summarizer(deps, limit, onCost) : undefined,
-    embed: deps.embed,
-    warn: (message) => ui.info(message),
-  });
-  if (result.changed || result.removed) ui.info(`Index: ${result.changed} updated, ${result.removed} removed.`);
+/** A new repo is indexed in full; a known one only where files changed. */
+export async function refreshIndex({ index, ui }: Pick<Deps, 'index' | 'ui'>): Promise<void> {
+  if (index.isEmpty()) ui.info('Building the index of this repo...');
+  const { indexed, removed } = await index.update((message) => ui.info(message));
+  if (!indexed.length && !removed.length) return;
+  const names = indexed.length <= 10 ? indexed.map((file) => `\n  ${file}`).join('') : '';
+  ui.info(`Index: ${indexed.length} indexed, ${removed.length} removed.${names}`);
 }
 
 /** Drafts the missing rule files and writes them after approval. Existing files are never touched. */

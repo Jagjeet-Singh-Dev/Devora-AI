@@ -127,3 +127,9 @@ test('only one session holds the write lock', () => {
   write(dir, 'lock', JSON.stringify({ pid: 2 ** 22 + 1 }));
   assert.ok(acquireLock(dir, 'c'), 'a lock from a dead process is taken over');
 });
+
+test('askAlways asks even for a listed command', async () => {
+  const ctx = { ...commandContext(tempRepo(), false), askAlways: true };
+  assert.match(await runCommand(ctx, ['node', '-e', '1'], 'x'), /refused/);
+  assert.equal(ctx.asked.length, 1);
+});

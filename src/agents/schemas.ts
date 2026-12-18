@@ -12,7 +12,8 @@ export const Triage = z.object({
 });
 
 export const ContextPack = z.object({
-  files: z.array(z.object({ path: z.string(), lines: z.string(), why: z.string() })),
+  brief: z.string().describe('A few sentences for CORTEX, citing code as path:start-end'),
+  files: z.array(z.object({ path: z.string(), lines: z.string().describe('A line or range in the live file, such as 12 or 12-40'), why: z.string() })),
   relatedCallers: z.array(z.string()),
   conventions: z.array(z.string()),
   unknowns: z.array(z.object({ question: z.string(), blocking: z.boolean() })),
@@ -21,8 +22,12 @@ export const ContextPack = z.object({
 export const Analysis = z.object({
   explanation: z.string().describe('The problem in plain language'),
   cause: z.string(),
+  assumptions: z.array(z.string()).describe('What you took as true without confirming it'),
+  questions: z.array(z.string()).describe('Only questions whose answers would change the plan'),
   options: z.array(z.string()),
   recommendation: z.string(),
+  steps: z.array(z.string()).describe('The proposed plan, in order'),
+  files: z.array(z.string()).describe('Repo paths you expect to change'),
   risks: z.array(z.string()),
 });
 
@@ -76,7 +81,6 @@ export const RuleDraft = z.object({
   modules: z.array(z.object({ folder: z.string(), rules: Rules })),
   questions: z.array(z.string()),
 });
-export const Summaries = z.object({ summaries: z.array(z.string()) });
 
 export type Triage = z.infer<typeof Triage>;
 export type ContextPack = z.infer<typeof ContextPack>;

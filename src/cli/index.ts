@@ -20,6 +20,9 @@ import { terminalUi as ui } from './ui.js';
 const config = loadConfig();
 const store = new Store();
 
+const openIndex = (root: string) =>
+  new RepoIndex(root, path.join(repoDir(root), 'index'), ollamaEmbedder(config), config.embeddingModel);
+
 function openRepo(): Deps {
   const root = repoRoot(process.cwd());
   const account = config.auth === 'account';
@@ -30,8 +33,7 @@ function openRepo(): Deps {
   return {
     config, store, ui, root, repoDir: dir, repoId: repoId(root),
     run: sdkRunner(config, root, key),
-    index: new RepoIndex(root, path.join(dir, 'index.db')),
-    embed: ollamaEmbedder(config),
+    index: openIndex(root),
     secret: getSecret,
   };
 }
@@ -42,6 +44,11 @@ const maintenance = (deps: Deps) =>
 
 async function chat(deps: Deps, session: Session): Promise<void> {
   ui.info(`Session ${session.id} in ${deps.root}. Type a task, or "exit".`);
+  try {
+    await refreshIndex(deps);
+  } catch (error) {
+    ui.info(`Index not updated: ${(error as Error).message}`);
+  }
   for (;;) {
     let request: string;
     try {
@@ -93,9 +100,22 @@ program.command('sessions').description('list sessions').action(() => {
   for (const s of store.sessions()) console.log(`${s.id}  ${s.created.slice(0, 16)}  ${s.repo}  ${s.title}`);
 });
 
-program.command('index').description('update the index of this repo').action(async () => {
-  const deps = openRepo();
-  await refreshIndex(maintenance(deps));
+// The index is local, so neither command needs a sign-in.
+const indexCommand = program.command('index').description('update the index of this repo').action(async () => {
+  const index = openIndex(repoRoot(process.cwd()));
+  await refreshIndex({ index, ui });
+  const { changed, removed } = index.stale();
+  if (!changed.length && !removed.length) return ui.info('The index is up to date.');
+  ui.info(`${changed.length + removed.length} file(s) still to index. Check: devora doctor`);
+  process.exitCode = 1;
+});
+indexCommand.command('status').description('show what is indexed and what has changed since').action(() => {
+  const status = openIndex(repoRoot(process.cwd())).status();
+  console.log(`Indexed: ${status.files} files, ${status.chunks} chunks`);
+  console.log(`Last update: ${status.updated || 'never'}`);
+  for (const file of status.changed) console.log(`  changed or new: ${file}`);
+  for (const file of status.removed) console.log(`  deleted: ${file}`);
+  if (!status.changed.length && !status.removed.length) console.log('Up to date.');
 });
 
 const rules = program.command('rules').description("the repo's rules in .devora/rules/");

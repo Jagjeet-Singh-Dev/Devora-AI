@@ -1,10 +1,11 @@
 import path from 'node:path';
 import {
-  Analysis, ChangeReport, ContextPack, Plan, QAReport, ReviewReport, Summary, Triage, type StepName,
+  AGENT_NAMES, Analysis, ChangeReport, ContextPack, Plan, QAReport, ReviewReport, Summary, Triage,
 } from '../agents/schemas.js';
 import { sessionDir } from '../config.js';
 import { ChangeTracker } from '../harness/changes.js';
 import { type CommandContext } from '../harness/commands.js';
+import { verifyCitations } from '../harness/citations.js';
 import { isSecretPath } from '../harness/files.js';
 import * as git from '../harness/git.js';
 import { removeTempTests, type ToolContext } from '../harness/tools.js';
@@ -31,7 +32,7 @@ export async function runTask(deps: Deps, session: Session, request: string): Pr
   }
   let state = 'failed';
   try {
-    await refreshIndex(task);
+    await refreshIndex(deps);
     if (!task.rules.length) deps.ui.info('No rules in this repo. Create them with: devora rules init');
     for (const rule of task.rules.filter((r) => r.file !== GLOBAL_FILE && !r.paths.length)) {
       deps.ui.info(`${rule.file} states no paths, so it never applies.`);
@@ -53,7 +54,26 @@ async function askAll(task: Task, questions: string[]): Promise<string> {
   return answers;
 }
 
-/** Triage, context, analysis and a plan the user approves. */
+const briefText = (pack: ContextPack) => [
+  pack.brief,
+  list('Files', pack.files.map((f) => `${f.path}:${f.lines} ${f.why}`)),
+  list('Callers', pack.relatedCallers),
+  list('Conventions', pack.conventions),
+  list('Unknowns', pack.unknowns.map((u) => u.question)),
+].filter(Boolean).join('\n');
+
+const analysisText = (a: Analysis) => [
+  a.explanation,
+  `Cause: ${a.cause}`,
+  list('Assumptions', a.assumptions),
+  list('Questions', a.questions),
+  list('Proposed plan', a.steps),
+  `Recommendation: ${a.recommendation}`,
+].filter(Boolean).join('\n\n');
+
+const skippedAgents = (plan: Plan) => AGENT_NAMES.filter((a) => !plan.agents.includes(a)).join(', ') || 'none';
+
+/** Triage, analysis and a plan the user approves. Nothing is changed here. */
 async function makePlan(task: Task, request: string) {
   const tools = toolContext(task.deps);
   let brief = `## Request\n${request}`;
@@ -63,24 +83,28 @@ async function makePlan(task: Task, request: string) {
     triage = await task.call('cortex', Triage, `${brief}\n\nTriage again with these answers.`, { tools });
   }
 
-  let context: ContextPack | undefined;
-  if (triage.path.includes('context')) {
-    context = await task.call('context', ContextPack, `${brief}\n\n${json('Triage', triage)}`, { tools });
-    task.touched = context.files.map((f) => f.path);
-    const blocking = context.unknowns.filter((u) => u.blocking).map((u) => u.question);
-    if (blocking.length) brief += `\n${await askAll(task, blocking)}`;
-  }
   let analysis: Analysis | undefined;
   if (triage.path.includes('analyzer')) {
-    analysis = await task.call('analyzer', Analysis, `${brief}\n\n${json('Context', context ?? {})}`, { tools });
+    const analyze = () => task.call('analyzer', Analysis, `${brief}\n\n${json('Triage', triage)}`, { tools });
+    analysis = await analyze();
+    task.touched = analysis.files;
+    task.deps.ui.show('Analysis', analysisText(analysis));
+    if (analysis.questions.length) {
+      brief += `\n${await askAll(task, analysis.questions)}`;
+      analysis = await analyze();
+      task.touched = analysis.files;
+      task.deps.ui.show('Analysis', analysisText(analysis));
+    }
   }
 
   let feedback = '';
   for (;;) {
     const plan = await task.call('cortex', Plan, [
-      brief, json('Triage', triage), json('Context', context ?? {}), json('Analysis', analysis ?? {}), feedback,
-      'Write the plan. "agents" lists only the agents that still need to run after approval, plus any already used.',
+      brief, json('Triage', triage), json('Analysis', analysis ?? {}), feedback,
+      'Write the plan. "agents" lists only the agents that still need to run after approval.',
     ].join('\n\n'), { tools });
+    // The Analyzer has already run or been skipped; CORTEX does not decide that now.
+    plan.agents = AGENT_NAMES.filter((a) => (a === 'analyzer' ? !!analysis : plan.agents.includes(a)));
     showPlan(task, plan, analysis);
     const choice = await task.deps.ui.select('Approve this plan?', [
       { value: 'approve', label: 'Approve' },
@@ -89,28 +113,41 @@ async function makePlan(task: Task, request: string) {
     ]);
     task.deps.store.audit(task.session.id, 'plan', plan.steps.join('; '), choice);
     if (choice === 'cancel') throw new Stopped('Plan not approved.');
-    if (choice === 'approve') return { plan, context, brief };
+    if (choice === 'approve') return { plan, brief };
     feedback = `## The user wants this changed\n${await task.deps.ui.text('What should change?')}`;
   }
 }
 
 function showPlan(task: Task, plan: Plan, analysis?: Analysis): void {
-  const all: StepName[] = ['context', 'analyzer', 'developer', 'reviewer', 'qa'];
   task.deps.ui.show('Plan', [
     plan.explanation,
-    analysis ? `Cause: ${analysis.cause}` : '',
+    list('Assumptions', analysis?.assumptions ?? []),
     list('Steps', plan.steps),
     list('Files', plan.files),
     list('Tests', plan.testPlan),
     list('Risks', plan.risks),
     `Agents: ${plan.agents.join(', ') || 'none'}`,
-    `Skipped: ${all.filter((a) => !plan.agents.includes(a)).join(', ') || 'none'}`,
+    `Skipped: ${skippedAgents(plan)}`,
   ].filter(Boolean).join('\n\n'));
+}
+
+/** Runs after approval. It only reads, so it needs no lock. */
+async function gatherContext(task: Task, brief: string, plan: Plan) {
+  if (!plan.agents.includes('context')) return { brief, context: undefined };
+  task.touched = plan.files;
+  const found = await task.call('context', ContextPack, `${brief}\n\n${json('Approved plan', plan)}`, { tools: toolContext(task.deps) });
+  const context = verifyCitations(task.deps.root, found);
+  task.deps.ui.show('Context', briefText(context));
+  const blocking = context.unknowns.filter((u) => u.blocking).map((u) => u.question);
+  if (blocking.length) brief += `\n${await askAll(task, blocking)}`;
+  return { brief, context };
 }
 
 async function pipeline(task: Task, request: string, branch: string): Promise<string> {
   const { deps } = task;
-  const { plan, context, brief } = await makePlan(task, request);
+  const approved = await makePlan(task, request);
+  const { plan } = approved;
+  const { brief, context } = await gatherContext(task, approved.brief, plan);
   if (!plan.agents.some((a) => a === 'developer' || a === 'reviewer' || a === 'qa')) return 'answered';
 
   let release = acquireLock(deps.repoDir, task.session.id);
@@ -180,7 +217,7 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
         round--; // a plan change is not a fix round
         continue;
       }
-      await refreshIndex(task);
+      await refreshIndex(deps);
       touch();
     }
 
@@ -194,10 +231,15 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
       if (broken.length || review.verdict === 'changes_requested') problems.push(json('Review findings to fix', review.findings));
     }
     if (!problems.length && plan.agents.includes('qa')) {
+      // QA asks before every command, including the ones the Developer may run unasked.
+      const commands = tools.commands;
+      if (commands) tools.commands = { ...commands, askAlways: true };
       qa = await task.call('qa', QAReport, [...base, json('Review', review ?? {}), `## Diff\n${diff()}`].join('\n\n'), { tools });
+      tools.commands = commands;
       removeTempTests(deps.root);
       guard();
-      if (qa.verdict === 'fail') problems.push(json('Failed QA cases to fix', qa.cases.filter((c) => !c.pass)));
+      const failed = qa.cases.filter((c) => !c.pass);
+      if (qa.verdict === 'fail' || failed.length) problems.push(json('Failed QA cases to fix', failed));
     }
 
     // Findings on an approved review are not sent back, but the user still hears about them.
@@ -217,7 +259,8 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
     'Summarize honestly, including what was not done or not tested.',
   ].join('\n\n'), { tools: toolContext(deps) });
   deps.ui.show('Summary', [
-    list('Done', summary.done), list('Not done', summary.notDone),
+    list('Done', summary.done), list('Not done', summary.notDone), `Skipped agents: ${skippedAgents(plan)}`,
+    list('QA cases', qa?.cases.map((c) => `${c.pass ? 'pass' : 'FAIL'}: ${c.name}`) ?? []),
     list('Not tested', qa?.notRun ?? []), list('Open findings', open),
   ].filter(Boolean).join('\n\n'));
 

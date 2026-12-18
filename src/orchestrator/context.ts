@@ -3,10 +3,8 @@ import path from 'node:path';
 import type { z } from 'zod';
 import type { AgentName } from '../agents/definitions.js';
 import { AgentFailed, type AgentCall, type RunAgent, type Tokens } from '../agents/runner.js';
-import { Summaries } from '../agents/schemas.js';
 import { ensureDir, sessionDir, type Config } from '../config.js';
-import type { Embedder } from '../rag/embed.js';
-import type { RepoIndex, Summarizer } from '../rag/index.js';
+import type { RepoIndex } from '../rag/index.js';
 import { applicableRules, guidance, loadRules, type RuleFile } from '../rulebook/index.js';
 import type { Session, Store } from '../store/db.js';
 import type { Ui } from '../ui.js';
@@ -20,7 +18,6 @@ export interface Deps {
   repoDir: string;
   repoId: string;
   index: RepoIndex;
-  embed?: Embedder;
   secret(scope: string, name: string): string | undefined;
 }
 
@@ -113,22 +110,4 @@ export class Task {
       throw error;
     }
   }
-}
-
-/** Haiku summaries for the index, in batches, within a spending limit. */
-export function summarizer(deps: Deps, limitUsd: number, onCost: (usd: number) => void = () => {}): Summarizer {
-  let spent = 0;
-  return async (chunks) => {
-    const out: string[] = [];
-    for (let i = 0; i < chunks.length; i += 20) {
-      if (spent >= limitUsd) break;
-      const batch = chunks.slice(i, i + 20);
-      const prompt = batch.map((c, n) => `### Chunk ${n + 1}: ${c.path} ${c.symbol}\n${c.text.slice(0, 4000)}`).join('\n\n');
-      const result = await deps.run({ agent: 'indexer', prompt, schema: Summaries, guidance: '', budgetUsd: limitUsd - spent });
-      spent += result.totalCostUsd;
-      onCost(result.totalCostUsd);
-      out.push(...batch.map((_, n) => result.output.summaries[n] ?? ''));
-    }
-    return out;
-  };
 }

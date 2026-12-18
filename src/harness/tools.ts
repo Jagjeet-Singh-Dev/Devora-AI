@@ -4,7 +4,6 @@ import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { ToolName } from '../agents/definitions.js';
 import { findText, repoFiles, type RepoIndex } from '../rag/index.js';
-import type { Embedder } from '../rag/embed.js';
 import { runCommand, type CommandContext } from './commands.js';
 import { checkPath } from './files.js';
 import { gitRead } from './git.js';
@@ -12,7 +11,6 @@ import { gitRead } from './git.js';
 export interface ToolContext {
   root: string;
   index: RepoIndex;
-  embed?: Embedder;
   /** Absent until the user has confirmed the repo's commands. */
   commands?: CommandContext;
   /** Set when a command changed git state, so the task can be stopped. */
@@ -27,8 +25,12 @@ const text = (value: string) => ({ content: [{ type: 'text' as const, text: valu
 export async function search(ctx: ToolContext, mode: 'meaning' | 'text' | 'files', query: string): Promise<string> {
   if (mode === 'files') return repoFiles(ctx.root).filter((file) => file.includes(query)).slice(0, 300).join('\n');
   if (mode === 'text') return findText(ctx.root, query).join('\n');
-  const hits = await ctx.index.search(query, ctx.embed);
-  return hits.map((h) => `${h.path}:${h.start}-${h.end} ${h.symbol} ${h.summary}`).join('\n');
+  try {
+    const hits = await ctx.index.search(query);
+    return hits.map((h) => `${h.path}:${h.start}-${h.end} ${h.symbol}`).join('\n');
+  } catch (error) {
+    return `Search by meaning is unavailable (${(error as Error).message}). Use mode "text".`;
+  }
 }
 
 export function writeTempTest(root: string, name: string, content: string): string {
@@ -42,7 +44,7 @@ export function writeTempTest(root: string, name: string, content: string): stri
 export function toolServer(ctx: ToolContext, names: ToolName[]) {
   const all = {
     search_code: tool('search_code',
-      'Search the repository. mode "meaning" searches the index, "text" finds a literal string, "files" lists paths containing the query.',
+      'Search the repository. mode "meaning" searches the vector index, "text" finds a literal string with ripgrep, "files" lists paths containing the query.',
       { mode: z.enum(['meaning', 'text', 'files']), query: z.string() },
       async ({ mode, query }) => text(await search(ctx, mode, query))),
     git_read: tool('git_read', 'Read git status, recent log, or the uncommitted diff.',

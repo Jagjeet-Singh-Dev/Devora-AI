@@ -43,6 +43,8 @@ export interface CommandContext {
   policy: CommandPolicy;
   secrets: Record<string, string>;
   ui: Ui;
+  /** Ask for every command, including listed ones. */
+  askAlways?: boolean;
   audit(detail: string, decision: string): void;
   log?(command: string, output: string): void;
   timeoutMs?: number;
@@ -58,7 +60,7 @@ export async function runCommand(ctx: CommandContext, argv: string[], reason: st
     return 'Refused: git and gh are not available here. Use git_read; commits and pushes are done by Devora.';
   }
   const line = JSON.stringify(argv);
-  if (!isAllowed(argv, ctx.policy)) {
+  if (ctx.askAlways || !isAllowed(argv, ctx.policy)) {
     const risk = riskOf(argv);
     ctx.ui.show(risk ? `Command needs approval (${risk})` : 'Command needs approval', `${line}\nReason: ${reason}`);
     const ok = await ctx.ui.confirm('Run it?');

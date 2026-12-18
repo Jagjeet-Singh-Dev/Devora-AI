@@ -18,9 +18,9 @@ Each agent is a separate Agent SDK `query()` call with its own prompt, model and
 
 ```
 request
-  -> CORTEX (triage) -> Context bot -> Analyzer -> CORTEX (plan)
+  -> CORTEX (triage) -> Analyzer -> CORTEX (plan)
   -> [APPROVE PLAN]
-  -> Developer -> Reviewer -> QA      (on failure, back to Developer, max 3 rounds)
+  -> Context bot -> Developer -> Reviewer -> QA      (on failure, back to Developer, max 3 rounds)
   -> CORTEX (summary)
   -> [APPROVE COMMIT] -> [APPROVE PUSH] -> [APPROVE PR]
 ```
@@ -35,9 +35,9 @@ For small tasks CORTEX may propose a shorter path (for example, Developer and Re
 | Agents | `@anthropic-ai/claude-agent-sdk` (0.3.352 checked on 2026-12-18, pinned) |
 | CLI | Commander, `@clack/prompts` |
 | Schemas | Zod |
-| Storage and search | SQLite (`better-sqlite3`), `sqlite-vec`, FTS5 |
+| Storage and search | SQLite (`better-sqlite3`) for sessions; LanceDB for the index; ripgrep for text search |
 | Embeddings | Ollama, `nomic-embed-text` (configurable) |
-| Parsing | tree-sitter with the PHP grammar |
+| Parsing | tree-sitter with the PHP, JavaScript and TypeScript grammars |
 | Secrets | OS keyring via `@napi-rs/keyring` |
 | Git and PRs | `git`, `gh` |
 
@@ -70,7 +70,7 @@ Data lives outside your repos:
   devora.db                repos, sessions, tasks, approvals, audit log
   claude/                  SDK transcripts (CLAUDE_CONFIG_DIR)
   repos/<repo-id>/
-    index.db               RAG index
+    index/                 LanceDB table and file hashes
     commands.json          approved commands for this repo
     lock                   the one session allowed to edit and run
   sessions/<session-id>/
@@ -83,14 +83,13 @@ Data lives outside your repos:
 | Agent | Model | Role | Input | Output | Tools |
 |---|---|---|---|---|---|
 | CORTEX | opus-5-5 | Triage, plan, route, summarize | Request, context, analysis, reports | Triage, Plan, Summary | `search_code`, Read |
-| Context bot | sonnet-5-5 | Gather relevant code | Triage | ContextPack | `search_code`, Read, `git_read` |
-| Analyzer | sonnet-5-5 | Explain the problem simply, propose a plan | Request, ContextPack | Analysis | Read, `search_code` |
+| Context bot | sonnet-5-5 | Gather relevant code | Approved Plan | ContextPack | `search_code`, Read, `git_read` |
+| Analyzer | sonnet-5-5 | Explain the problem simply, list assumptions and questions, propose a plan | Request, Triage | Analysis | Read, `search_code` |
 | Developer | opus-5-5 | Write readable, optimized code | Approved Plan, ContextPack, findings | ChangeReport | Read, Edit, Write, `search_code`, `run_command` |
 | Reviewer | opus-5-5 | Performance, high traffic, effects on related code | Plan, diff | ReviewReport | Read, `search_code`, `git_read` |
-| QA | sonnet-5-5 | Edge cases and the whole workflow | Plan, diff, ReviewReport | QAReport | Read, `search_code`, `run_command`, `write_temp_test` |
-| Indexer | haiku-5-5 | Summaries for the index | Code chunks | Summaries | none |
+| QA | sonnet-5-5 | Edge cases and the whole workflow, with the repo's own test runner | Plan, diff, ReviewReport | QAReport | Read, `search_code`, `run_command`, `write_temp_test` |
 
-Every agent except the Indexer also receives the applicable rules (section 9) and, if present, the repo's `CLAUDE.md`. Full model IDs are `claude-<name>`.
+Every agent also receives the applicable rules (section 9) and, if present, the repo's `CLAUDE.md`. Full model IDs are `claude-<name>`.
 
 - **Reviewer** cannot edit or run anything. Its high-traffic check is by reading code: N+1 queries, missing indexes, unbounded queries, caching, locking and race conditions.
 - **QA** writes temporary tests only in `tests/_devora/`, which the harness removes afterward. Tests worth keeping are reported and added by the Developer, so they get reviewed.
@@ -101,9 +100,10 @@ All handoffs pass through the orchestrator and are saved. Agents share no conver
 
 | From → To | Data |
 |---|---|
-| CORTEX → Context bot | `Triage {goal, type, size, questions[], path[]}` |
-| Context bot → Analyzer, Developer | `ContextPack {files[{path, lines, why}], relatedCallers[], conventions[], unknowns[]}` |
-| Analyzer → CORTEX | `Analysis {explanation, cause, options[], recommendation, risks[]}` |
+| CORTEX → Analyzer | `Triage {goal, type, size, questions[], path[]}` |
+| CORTEX → Context bot | the approved `Plan` |
+| Context bot → Developer | `ContextPack {brief, files[{path, lines, why}], relatedCallers[], conventions[], unknowns[]}` |
+| Analyzer → CORTEX | `Analysis {explanation, cause, assumptions[], questions[], options[], recommendation, steps[], files[], risks[]}` |
 | CORTEX → you → Developer | `Plan {explanation, steps[], files[], agents[], testPlan, risks[]}` |
 | Developer → Reviewer | `ChangeReport {filesChanged[], summary, commandsRun[]}` plus the real diff |
 | Reviewer → Developer or QA | `ReviewReport {verdict, findings[{severity, file, line, problem, fix, rule}]}` |
@@ -111,7 +111,8 @@ All handoffs pass through the orchestrator and are saved. Agents share no conver
 | CORTEX → you | `Summary {done, notDone, openFindings[], commitMessage, prText}` |
 
 Rules:
-- If `Triage.questions` or `ContextPack.unknowns` would change the plan, you are asked before planning continues.
+- You are asked `Triage.questions` and `Analysis.questions` before the plan is written, and blocking `ContextPack.unknowns` before development.
+- The plan and the summary name the skipped agents.
 - The diff comes from the harness, not from the Developer's description.
 - After 3 fix rounds, the loop ends and you are shown what is still open. Nothing is committed without your approval.
 - If a step needs something outside the approved plan, the plan comes back to you.
@@ -135,9 +136,9 @@ Rules:
 
 ### Commands
 
-`run_command` runs on your machine, in your checked-out branch.
+`run_command` runs on your machine, in your checked-out branch. **QA asks you before every command, listed or not.**
 
-- Commands in `commands.json` (for example `php -l`, PHPUnit, Pest, PHPStan) run without asking. You approve this list per repo.
+- For the Developer, commands in `commands.json` (for example `php -l`, PHPUnit, Pest, PHPStan) run without asking. You approve this list per repo.
 - **Every other command asks you first.** Dependency installs, network access, deletes and database migrations are labelled as such, and are never added to the list.
 - Git commands that change state are refused.
 - The command gets a clean environment with only the variables approved for it. Output is redacted before an agent sees it.
@@ -147,7 +148,7 @@ Rules:
 
 Commands run with your full user permissions. A script, test or Composer hook can delete files, use the network or read secrets, including from an unlocked keyring, and Devora cannot see inside it. Tests can also wipe a real database (for example Laravel's `RefreshDatabase`). So the first time QA runs in a repo, you confirm which database and environment tests use.
 
-A listed command such as PHPUnit runs whatever code the task has just written, without a further question.
+A listed command such as PHPUnit, run by the Developer, runs whatever code the task has just written, without a further question.
 
 ### Git
 
@@ -175,17 +176,17 @@ Every answer is written to the audit log. There is no "approve everything" optio
 ## 9. RAG and rule book
 
 **Index, one per repo**
-- New repo: full index. Known repo: only files whose hash changed, checked at task start and after edits.
-- PHP is split by class and method with tree-sitter; other text files by size.
-- Stored per chunk: path, lines, symbol, Haiku summary, embedding, keyword index.
-- Search merges vector and keyword results.
-- `vendor/`, `node_modules/`, ignored files and secret files are skipped.
-- Indexed text is only a pointer. Agents read the live file before relying on it.
+- Updated when a chat starts, at task start and after edits. New repo: full index. Known repo: only new or changed files (by hash); deleted files are removed.
+- PHP, JavaScript and TypeScript are split by function and class with tree-sitter; other text files by size.
+- Stored per chunk in LanceDB: path, lines, symbol, text, embedding. Embedding is local (Ollama), so indexing costs nothing.
+- The Context bot combines vector search, ripgrep and reading the live files. Live files win: a hit from a changed file is re-located or dropped, and cited lines that do not exist are removed from the brief.
+- Ignored files, binaries, dependency folders, secret files and files containing recognized keys are skipped.
+- If Ollama is down, files stay unindexed until the next run; text search still works.
 
 **Rule book, in the target repo**
 - `.devora/rules/global.md` plus one file per module (a direct subfolder of `app/` or `src/`). No RAG: files are read directly and `.devora/` is not indexed.
 - Each file states its `paths` in front matter; each `##` heading is a named rule.
-- The global file always applies. A module file applies when a file being touched matches: the context files while planning, then the planned and really changed files.
+- The global file always applies. A module file applies when a file being touched matches: the Analyzer's files while planning, then the planned and really changed files.
 - Rules are read once per task, so changes made during a task apply to the next one.
 - The Reviewer reports each broken rule by name, and a broken rule goes back to the Developer.
 - `devora rules init` has an agent draft the missing files, written after your approval. A rule proposed after a task is added to `global.md`, also only with your approval.
@@ -211,6 +212,7 @@ devora resume [id]     continue a session
 devora sessions        list sessions
 devora login|logout    use your Claude account (login --api-key to switch back)
 devora index           update the index
+devora index status    what is indexed and what changed since
 devora rules init      draft starter rule files
 devora rules list      show which rules apply
 devora vault set|list|remove
@@ -226,7 +228,7 @@ devora doctor          check sign-in, Ollama, gh, keyring
 | Approvals and audit | `devora.db` | what, decision, time, commands run |
 | Handoffs and logs | `sessions/` | JSON from section 6, redacted output |
 | Baselines | `sessions/` | original files |
-| Index | `index.db` | chunks, summaries, vectors |
+| Index | `index/` | chunks, vectors, file hashes |
 | Transcripts | `claude/` | full agent conversations, which include code |
 | Secrets | OS keyring | values only here |
 
@@ -236,7 +238,7 @@ Data is kept until you delete it.
 
 - How long an in-process tool call can wait for your answer before it times out.
 - The `dontAsk`, `PreToolUse` and custom tool combination behaves as described.
-- `sqlite-vec` loads with `better-sqlite3`, and `@napi-rs/keyring` works on your desktop.
+- `@napi-rs/keyring` works on your desktop.
 - `nomic-embed-text` search quality on your PHP code.
 
 ## 14. Build order

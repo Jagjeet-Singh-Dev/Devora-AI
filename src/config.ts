@@ -6,9 +6,8 @@ import path from 'node:path';
 export interface Config {
   /** 'account' uses a Claude subscription signed in with `devora login`. */
   auth: 'api-key' | 'account';
-  models: { opus: string; sonnet: string; haiku: string };
+  models: { opus: string; sonnet: string };
   budgetUsd: number;
-  indexBudgetUsd: number;
   maxTurns: number;
   embeddingModel: string;
   ollamaUrl: string;
@@ -16,9 +15,8 @@ export interface Config {
 
 const DEFAULTS: Config = {
   auth: 'api-key',
-  models: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5' },
+  models: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5' },
   budgetUsd: 5,
-  indexBudgetUsd: 5,
   maxTurns: 60,
   embeddingModel: 'nomic-embed-text',
   ollamaUrl: 'http://localhost:11434',

@@ -23,7 +23,7 @@ export function dirtyFiles(root: string): string[] {
   return entries.filter(Boolean).map((line) => line.slice(3));
 }
 
-const EXCLUDE_SECRETS = ['.env*', '*.pem', '*.key', '*.p12', '*.pfx', 'auth.json', 'credentials*', 'secrets.*', 'wp-config.php']
+const EXCLUDE_SECRETS = ['.env*', '*.env', '*.ppk', '*.pem', '*.key', '*.p12', '*.pfx', 'auth.json', 'credentials*', 'secrets.*', 'wp-config.php']
   .map((pattern) => `:(exclude,glob)**/${pattern}`);
 
 export function gitRead(root: string, command: 'status' | 'log' | 'diff', file?: string): string {
