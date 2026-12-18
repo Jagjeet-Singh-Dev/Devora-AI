@@ -20,7 +20,7 @@ Each agent is a separate Agent SDK `query()` call with its own prompt, model and
 request
   -> CORTEX (triage) -> Context bot -> Analyzer -> CORTEX (plan)
   -> [APPROVE PLAN]
-  -> Developer -> Reviewer -> QA      (on failure, back to Developer, max 2 rounds)
+  -> Developer -> Reviewer -> QA      (on failure, back to Developer, max 3 rounds)
   -> CORTEX (summary)
   -> [APPROVE COMMIT] -> [APPROVE PUSH] -> [APPROVE PR]
 ```
@@ -114,7 +114,7 @@ All handoffs pass through the orchestrator and are saved. Agents share no conver
 Rules:
 - If `Triage.questions` or `ContextPack.unknowns` would change the plan, you are asked before planning continues.
 - The diff comes from the harness, not from the Developer's description.
-- After 2 failed fix rounds, you choose: continue, accept as is, or stop.
+- After 3 fix rounds, the loop ends and you are shown what is still open. Nothing is committed without your approval.
 - If a step needs something outside the approved plan, the plan comes back to you.
 
 ## 7. Permissions and harness
@@ -166,7 +166,7 @@ No agent can write to git. The orchestrator commits, pushes and opens PRs, each 
 | 2 | Repo command list and test environment first set, or changed | Commands, database, variables |
 | 3 | Plan ready | Explanation, steps, files, agents, risks |
 | 4 | Command not on the list | Exact command and reason |
-| 5 | Plan must change, fix rounds exhausted, or budget reached | What happened and options |
+| 5 | Plan must change, or budget reached | What happened and options |
 | 6 | Commit | Diff, message, open findings |
 | 7 | Push | Remote, branch, commits |
 | 8 | Pull request | Base, title, body |

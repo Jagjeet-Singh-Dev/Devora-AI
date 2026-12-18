@@ -17,6 +17,10 @@ import { clearLeftoverTests, ensureCommands, ensureRuleBook, refreshIndex, toolC
 const json = (label: string, data: unknown) => `## ${label}\n${JSON.stringify(data, null, 2)}`;
 const list = (title: string, items: string[]) => (items.length ? `${title}:\n${items.map((i) => `- ${i}`).join('\n')}` : '');
 const DIFF_LIMIT = 150_000;
+/** How many times findings go back to the Developer before they are reported to the user. */
+const MAX_FIX_ROUNDS = 3;
+
+const describe = (f: ReviewReport['findings'][number]) => `[${f.severity}] ${f.file}:${f.line} ${f.problem} Suggested fix: ${f.fix}`;
 
 export async function runTask(deps: Deps, session: Session, request: string): Promise<void> {
   const branch = git.currentBranch(deps.root);
@@ -146,10 +150,12 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
   let change: ChangeReport | undefined;
   let review: ReviewReport | undefined;
   let qa: QAReport | undefined;
-  let rounds = 0;
+  let open: string[] = [];
 
-  for (;;) {
+  for (let round = 0; ; round++) {
     guard();
+    if (round) deps.ui.info(`Fix round ${round} of ${MAX_FIX_ROUNDS}.`);
+    qa = undefined;
     const base = [brief, json('Approved plan', plan)];
     if (develops) {
       change = await task.call('developer', ChangeReport, [...base, json('Context', context ?? {}), findings].join('\n\n'),
@@ -162,6 +168,7 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
         showPlan(task, next);
         if (!(await task.approve('plan', 'Approve the revised plan?'))) throw new Stopped('Revised plan not approved. Changes so far are still in your working tree.');
         plan = next;
+        round--; // a plan change is not a fix round
         continue;
       }
       await refreshIndex(task);
@@ -179,21 +186,17 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
       if (qa.verdict === 'fail') problems.push(json('Failed QA cases to fix', qa.cases.filter((c) => !c.pass)));
     }
 
+    // Findings on an approved review are not sent back, but the user still hears about them.
+    open = [
+      ...(review?.findings.map(describe) ?? []),
+      ...(qa?.cases.filter((c) => !c.pass).map((c) => `[QA] ${c.name}: expected ${c.expected}, got ${c.actual}`) ?? []),
+    ];
     if (!problems.length) break;
     findings = problems.join('\n\n');
     deps.ui.show('Problems found', findings);
-    if (!develops) break;
-    if (rounds++ < deps.config.fixRounds) continue;
-
-    const choice = await deps.ui.select(`Still failing after ${deps.config.fixRounds} fix rounds.`, [
-      { value: 'continue', label: 'Try another round' },
-      { value: 'accept', label: 'Accept as is' },
-      { value: 'stop', label: 'Stop' },
-    ]);
-    deps.store.audit(task.session.id, 'fix-rounds', findings, choice);
-    if (choice === 'stop') throw new Stopped('Changes are still in your working tree.');
-    if (choice === 'accept') break;
+    if (!develops || round === MAX_FIX_ROUNDS) break;
   }
+  if (open.length) deps.ui.show('Still open', list('Findings', open));
 
   const summary = await task.call('cortex', Summary, [
     json('Plan', plan), json('Change report', change ?? {}), json('Review', review ?? {}), json('QA', qa ?? {}),
@@ -201,7 +204,7 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
   ].join('\n\n'), { tools: toolContext(deps) });
   deps.ui.show('Summary', [
     list('Done', summary.done), list('Not done', summary.notDone),
-    list('Not tested', qa?.notRun ?? []), list('Open findings', summary.openFindings),
+    list('Not tested', qa?.notRun ?? []), list('Open findings', open),
   ].filter(Boolean).join('\n\n'));
 
   if (summary.ruleProposal) {
@@ -211,7 +214,7 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
     }
   }
   guard();
-  return develops ? deliver(task, tracker, branch, plan, summary) : 'reviewed';
+  return develops ? deliver(task, tracker, branch, plan, summary, open) : 'reviewed';
 }
 
 function commandContext(task: Task, policy: NonNullable<CommandContext['policy']>): CommandContext {
@@ -229,7 +232,7 @@ function commandContext(task: Task, policy: NonNullable<CommandContext['policy']
 }
 
 /** Each of commit, push and pull request needs its own approval. */
-async function deliver(task: Task, tracker: ChangeTracker, branch: string, plan: Plan, summary: Summary): Promise<string> {
+async function deliver(task: Task, tracker: ChangeTracker, branch: string, plan: Plan, summary: Summary, open: string[]): Promise<string> {
   const { deps } = task;
   const changed = tracker.changedFiles();
   const skipped = changed.filter((f) => isSecretPath(f) || git.isIgnored(deps.root, f));
@@ -247,7 +250,7 @@ async function deliver(task: Task, tracker: ChangeTracker, branch: string, plan:
     list('WARNING, these had your own uncommitted edits, which would be committed too', mixed),
     list('Changed but not in the plan', unplanned),
     list('Changed but left out (secret or ignored)', skipped),
-    list('Open findings', summary.openFindings),
+    list('Open findings', open),
   ].filter(Boolean).join('\n\n'));
   if (!(await task.approve('commit', 'Commit these files?'))) {
     deps.ui.info('Not committed. The changes are in your working tree.');

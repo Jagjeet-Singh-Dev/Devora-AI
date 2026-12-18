@@ -10,7 +10,6 @@ export interface Config {
   budgetUsd: number;
   indexBudgetUsd: number;
   maxTurns: number;
-  fixRounds: number;
   embeddingModel: string;
   ollamaUrl: string;
 }
@@ -21,7 +20,6 @@ const DEFAULTS: Config = {
   budgetUsd: 5,
   indexBudgetUsd: 5,
   maxTurns: 60,
-  fixRounds: 2,
   embeddingModel: 'nomic-embed-text',
   ollamaUrl: 'http://localhost:11434',
 };

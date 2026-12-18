@@ -16,7 +16,15 @@ export interface AgentCall<T> {
   resume?: string;
 }
 
+export interface Tokens {
+  input: number;
+  /** Part of `input` that was read from the prompt cache. */
+  cached: number;
+  output: number;
+}
+
 export interface AgentResult<T> {
+  tokens?: Tokens;
   output: T;
   /** Total reported by the SDK. For a resumed session it includes earlier turns. */
   totalCostUsd: number;
@@ -24,7 +32,7 @@ export interface AgentResult<T> {
 }
 
 export class AgentFailed extends Error {
-  constructor(message: string, readonly totalCostUsd: number, readonly sessionId?: string) {
+  constructor(message: string, readonly totalCostUsd: number, readonly sessionId?: string, readonly tokens?: Tokens) {
     super(message);
   }
 }
@@ -73,6 +81,7 @@ export function agentOptions<T>(config: Config, root: string, key: string | unde
 
 export const sdkRunner = (config: Config, root: string, key: string | undefined): RunAgent => async <T>(call: AgentCall<T>) => {
   let cost = 0;
+  let tokens: Tokens | undefined;
   let sessionId: string | undefined;
   let output: unknown;
   let failure: string | undefined;
@@ -81,6 +90,10 @@ export const sdkRunner = (config: Config, root: string, key: string | undefined)
       if (message.type !== 'result') continue;
       cost = message.total_cost_usd;
       sessionId = message.session_id;
+      const { usage } = message;
+      const cached = usage.cache_read_input_tokens ?? 0;
+      const input = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + cached;
+      tokens = { input, cached, output: usage.output_tokens };
       if (message.subtype === 'success' && !message.is_error) output = message.structured_output;
       else failure = message.subtype;
     }
@@ -90,7 +103,7 @@ export const sdkRunner = (config: Config, root: string, key: string | undefined)
   }
   const parsed = call.schema.safeParse(output);
   if (failure || !parsed.success) {
-    throw new AgentFailed(`${call.agent} failed: ${failure ?? 'invalid output'}`, cost, sessionId);
+    throw new AgentFailed(`${call.agent} failed: ${failure ?? 'invalid output'}`, cost, sessionId, tokens);
   }
-  return { output: parsed.data, totalCostUsd: cost, sessionId: sessionId! };
+  return { output: parsed.data, totalCostUsd: cost, sessionId: sessionId!, tokens };
 };

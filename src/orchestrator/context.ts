@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { z } from 'zod';
 import type { AgentName } from '../agents/definitions.js';
-import { AgentFailed, type AgentCall, type RunAgent } from '../agents/runner.js';
+import { AgentFailed, type AgentCall, type RunAgent, type Tokens } from '../agents/runner.js';
 import { Summaries } from '../agents/schemas.js';
 import { ensureDir, sessionDir, type Config } from '../config.js';
 import type { Embedder } from '../rag/embed.js';
@@ -40,6 +40,7 @@ type CallExtras<T> = Omit<AgentCall<T>, 'agent' | 'prompt' | 'schema' | 'guidanc
 export class Task {
   readonly budget: Budget;
   private step = 0;
+  private tokens = 0;
 
   constructor(readonly deps: Deps, readonly session: Session, readonly id: string) {
     this.budget = new Budget(deps.config.budgetUsd);
@@ -65,6 +66,13 @@ export class Task {
     this.budget.limit += more;
   }
 
+  private showTokens(agent: AgentName, tokens?: Tokens): void {
+    if (!tokens) return;
+    this.tokens += tokens.input + tokens.output;
+    const n = (value: number) => value.toLocaleString('en-US');
+    this.deps.ui.info(`${agent} used ${n(tokens.input)} tokens in (${n(tokens.cached)} cached), ${n(tokens.output)} out. Task total: ${n(this.tokens)}.`);
+  }
+
   async call<T>(agent: AgentName, schema: z.ZodType<T>, prompt: string, extras: CallExtras<T> = {}): Promise<T> {
     await this.ensureBudget();
     this.deps.ui.info(`${agent} is working...`);
@@ -85,10 +93,14 @@ export class Task {
         resume: resumed ?? undefined,
       });
       account(result.totalCostUsd, result.sessionId);
+      this.showTokens(agent, result.tokens);
       this.save(`${agent}.json`, result.output);
       return result.output;
     } catch (error) {
-      if (error instanceof AgentFailed) account(error.totalCostUsd, error.sessionId);
+      if (error instanceof AgentFailed) {
+        account(error.totalCostUsd, error.sessionId);
+        this.showTokens(agent, error.tokens);
+      }
       throw error;
     }
   }

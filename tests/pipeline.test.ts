@@ -84,11 +84,11 @@ test('an approved commit contains only the task\'s files, and push is asked sepa
   assert.ok(t.asked.some((q) => /Push main/.test(q)));
 });
 
-test('a QA failure sends the work back, and the user decides after two rounds', async () => {
+test('a QA failure sends the work back at most three times', async () => {
   const fail = { verdict: 'fail', cases: [{ name: 'n', steps: 's', expected: 'e', actual: 'a', pass: false }], notRun: [] };
-  const t = setup([], ['approve', 'stop'], [fail, fail, fail]);
+  const t = setup([], ['approve'], [fail, fail, fail, fail]);
   await runTask(t.deps, t.session, 'fix it');
-  assert.equal(t.calls.filter((c) => c === 'developer').length, 3);
+  assert.equal(t.calls.filter((c) => c === 'developer').length, 4);
   assert.equal(commits(t.root), 1);
 });
 
