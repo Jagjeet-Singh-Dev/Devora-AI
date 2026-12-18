@@ -8,11 +8,11 @@ import { type CommandContext } from '../harness/commands.js';
 import { isSecretPath } from '../harness/files.js';
 import * as git from '../harness/git.js';
 import { removeTempTests, type ToolContext } from '../harness/tools.js';
-import { loadRuleBook, saveRuleBook } from '../rulebook/index.js';
+import { addGlobalRule, GLOBAL_FILE } from '../rulebook/index.js';
 import type { Session } from '../store/db.js';
 import { Stopped, Task, type Deps } from './context.js';
 import { acquireLock } from './lock.js';
-import { clearLeftoverTests, ensureCommands, ensureRuleBook, refreshIndex, toolContext } from './setup.js';
+import { clearLeftoverTests, ensureCommands, refreshIndex, toolContext } from './setup.js';
 
 const json = (label: string, data: unknown) => `## ${label}\n${JSON.stringify(data, null, 2)}`;
 const list = (title: string, items: string[]) => (items.length ? `${title}:\n${items.map((i) => `- ${i}`).join('\n')}` : '');
@@ -20,7 +20,7 @@ const DIFF_LIMIT = 150_000;
 /** How many times findings go back to the Developer before they are reported to the user. */
 const MAX_FIX_ROUNDS = 3;
 
-const describe = (f: ReviewReport['findings'][number]) => `[${f.severity}] ${f.file}:${f.line} ${f.problem} Suggested fix: ${f.fix}`;
+const describe = (f: ReviewReport['findings'][number]) => `[${f.severity}] ${f.file}:${f.line} ${f.problem} Suggested fix: ${f.fix}${f.rule ? ` (breaks rule "${f.rule}")` : ''}`;
 
 export async function runTask(deps: Deps, session: Session, request: string): Promise<void> {
   const branch = git.currentBranch(deps.root);
@@ -32,7 +32,10 @@ export async function runTask(deps: Deps, session: Session, request: string): Pr
   let state = 'failed';
   try {
     await refreshIndex(task);
-    await ensureRuleBook(task);
+    if (!task.rules.length) deps.ui.info('No rules in this repo. Create them with: devora rules init');
+    for (const rule of task.rules.filter((r) => r.file !== GLOBAL_FILE && !r.paths.length)) {
+      deps.ui.info(`${rule.file} states no paths, so it never applies.`);
+    }
     state = await pipeline(task, request, branch);
   } catch (error) {
     if (!(error instanceof Stopped)) throw error;
@@ -63,6 +66,7 @@ async function makePlan(task: Task, request: string) {
   let context: ContextPack | undefined;
   if (triage.path.includes('context')) {
     context = await task.call('context', ContextPack, `${brief}\n\n${json('Triage', triage)}`, { tools });
+    task.touched = context.files.map((f) => f.path);
     const blocking = context.unknowns.filter((u) => u.blocking).map((u) => u.question);
     if (blocking.length) brief += `\n${await askAll(task, blocking)}`;
   }
@@ -145,6 +149,10 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
     if (git.currentBranch(deps.root) !== branch) throw new Stopped(`The branch changed from ${branch}.`);
   };
   const diff = () => (develops ? tracker.diff() : git.gitRead(deps.root, 'diff')).slice(0, DIFF_LIMIT);
+  // The planned files and whatever really changed decide which module rules apply.
+  const touch = () => {
+    task.touched = [...plan.files, ...(develops ? tracker.changedFiles() : git.dirtyFiles(deps.root))];
+  };
 
   let findings = '';
   let change: ChangeReport | undefined;
@@ -157,6 +165,7 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
     if (round) deps.ui.info(`Fix round ${round} of ${MAX_FIX_ROUNDS}.`);
     qa = undefined;
     const base = [brief, json('Approved plan', plan)];
+    touch();
     if (develops) {
       change = await task.call('developer', ChangeReport, [...base, json('Context', context ?? {}), findings].join('\n\n'),
         { tools, beforeWrite: (file) => tracker.snapshot(file) });
@@ -172,12 +181,17 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
         continue;
       }
       await refreshIndex(task);
+      touch();
     }
 
     const problems: string[] = [];
     if (plan.agents.includes('reviewer')) {
       review = await task.call('reviewer', ReviewReport, [...base, `## Diff\n${diff()}`].join('\n\n'), { tools: toolContext(deps) });
-      if (review.verdict === 'changes_requested') problems.push(json('Review findings to fix', review.findings));
+      // A broken rule goes back to the Developer whatever the verdict says.
+      const names = new Set(task.applicable().flatMap((r) => r.rules));
+      const broken = [...new Set(review.findings.flatMap((f) => (f.rule && names.has(f.rule) ? [f.rule] : [])))];
+      if (broken.length) deps.ui.show('Broken rules', broken.join('\n'));
+      if (broken.length || review.verdict === 'changes_requested') problems.push(json('Review findings to fix', review.findings));
     }
     if (!problems.length && plan.agents.includes('qa')) {
       qa = await task.call('qa', QAReport, [...base, json('Review', review ?? {}), `## Diff\n${diff()}`].join('\n\n'), { tools });
@@ -207,14 +221,15 @@ async function build(task: Task, branch: string, brief: string, approved: Plan, 
     list('Not tested', qa?.notRun ?? []), list('Open findings', open),
   ].filter(Boolean).join('\n\n'));
 
-  if (summary.ruleProposal) {
-    deps.ui.show('Proposed rule', summary.ruleProposal);
-    if (await task.approve('rulebook', 'Add it to the rule book?')) {
-      saveRuleBook(deps.repoDir, `${loadRuleBook(deps.repoDir) ?? ''}\n- ${summary.ruleProposal}\n`);
-    }
-  }
   guard();
-  return develops ? deliver(task, tracker, branch, plan, summary, open) : 'reviewed';
+  const state = develops ? await deliver(task, tracker, branch, plan, summary, open) : 'reviewed';
+  // After the commit, so a new rule is never part of the task's own changes.
+  const proposal = summary.ruleProposal;
+  if (proposal) {
+    deps.ui.show('Proposed rule', `${proposal.name}: ${proposal.rule}`);
+    if (await task.approve('rulebook', `Add it to ${GLOBAL_FILE}?`)) addGlobalRule(deps.root, proposal);
+  }
+  return state;
 }
 
 function commandContext(task: Task, policy: NonNullable<CommandContext['policy']>): CommandContext {

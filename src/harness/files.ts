@@ -25,6 +25,8 @@ export function checkPath(root: string, file: string, mode: 'read' | 'write'): s
     throw new Error(`${file} is outside the repository`);
   }
   if (isSecretPath(real) || isSecretPath(absolute)) throw new Error(`${file} is a secret file and is blocked`);
-  if (mode === 'write' && relative.split(path.sep).includes('.git')) throw new Error('.git is never writable');
+  const parts = relative.split(path.sep);
+  if (mode === 'write' && parts.includes('.git')) throw new Error('.git is never writable');
+  if (mode === 'write' && parts.includes('.devora')) throw new Error('.devora holds your rules and is never writable');
   return relative;
 }

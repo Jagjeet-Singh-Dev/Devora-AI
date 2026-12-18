@@ -1,9 +1,12 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { RuleBook } from '../agents/schemas.js';
+import { RuleDraft } from '../agents/schemas.js';
 import { loadPolicy, savePolicy, type CommandPolicy } from '../harness/commands.js';
 import { removeTempTests, search, TEMP_TESTS, type ToolContext } from '../harness/tools.js';
-import { loadRuleBook, RULEBOOK_REQUEST, saveRuleBook } from '../rulebook/index.js';
+import { repoFiles } from '../rag/index.js';
+import {
+  DRAFT_REQUEST, findModules, GLOBAL_FILE, renderRuleFile, writeRuleFile,
+} from '../rulebook/index.js';
 import { summarizer, type Deps, type Task } from './context.js';
 
 export const toolContext = (deps: Deps): ToolContext => ({ root: deps.root, index: deps.index, embed: deps.embed });
@@ -28,16 +31,30 @@ export async function refreshIndex(task: Task): Promise<void> {
   if (result.changed || result.removed) ui.info(`Index: ${result.changed} updated, ${result.removed} removed.`);
 }
 
-export async function ensureRuleBook(task: Task, options: { regenerate?: boolean } = {}): Promise<void> {
+/** Drafts the missing rule files and writes them after approval. Existing files are never touched. */
+export async function initRules(task: Task): Promise<void> {
   const { deps } = task;
-  if (!options.regenerate && loadRuleBook(deps.repoDir) !== undefined) return;
-  const book = await task.call('context', RuleBook, RULEBOOK_REQUEST, { tools: toolContext(deps) });
-  deps.ui.show('Draft rule book', book.markdown);
-  if (book.questions.length) deps.ui.show('Inconsistencies found', book.questions.join('\n'));
-  if (await task.approve('rulebook', 'Save this rule book?')) {
-    saveRuleBook(deps.repoDir, book.markdown);
-    deps.ui.info(`Saved. Edit it any time: ${path.join(deps.repoDir, 'rulebook.md')}`);
-  }
+  const { root, ui } = deps;
+  const modules = findModules(repoFiles(root));
+  const missing = (file: string) => !existsSync(path.join(root, file));
+  const wanted = modules.filter((m) => missing(m.file));
+  if (!missing(GLOBAL_FILE) && !wanted.length) return ui.info('All rule files already exist.');
+
+  const draft = await task.call('context', RuleDraft,
+    `${DRAFT_REQUEST}\n\nModule folders:\n${wanted.map((m) => m.folder).join('\n') || '(none)'}`,
+    { tools: toolContext(deps) });
+  const files = wanted.map((m) => ({
+    file: m.file,
+    content: renderRuleFile(`Rules for ${m.folder}`, [`${m.folder}/**`],
+      draft.modules.find((d) => d.folder.replace(/\/$/, '') === m.folder)?.rules ?? []),
+  }));
+  if (missing(GLOBAL_FILE)) files.unshift({ file: GLOBAL_FILE, content: renderRuleFile('Global rules', ['**'], draft.global) });
+
+  for (const { file, content } of files) ui.show(file, content);
+  if (draft.questions.length) ui.show('Inconsistencies found', draft.questions.join('\n'));
+  if (!(await task.approve('rulebook', `Write these ${files.length} rule files?`))) return;
+  for (const { file, content } of files) writeRuleFile(root, file, content);
+  ui.info('Saved. Edit them any time, and commit them with your code.');
 }
 
 async function detectCommands(deps: Deps): Promise<string[][]> {

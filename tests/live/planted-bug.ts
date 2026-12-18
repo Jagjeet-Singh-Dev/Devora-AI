@@ -16,7 +16,7 @@ import { savePolicy } from '../../src/harness/commands.js';
 import type { Deps } from '../../src/orchestrator/context.js';
 import { runTask } from '../../src/orchestrator/pipeline.js';
 import { RepoIndex } from '../../src/rag/index.js';
-import { saveRuleBook } from '../../src/rulebook/index.js';
+import { renderRuleFile, writeRuleFile } from '../../src/rulebook/index.js';
 import { Store } from '../../src/store/db.js';
 import { apiKey } from '../../src/vault/index.js';
 import { fakeUi, tempRepo, write } from '../helpers.js';
@@ -48,7 +48,8 @@ const root = tempRepo({
   'src/dashboard.php': '<?php\n// Runs on every page view, with up to 5000 customer ids.\n$counts = (new OrderReport($db))->countsFor($customerIds);\n',
 });
 const dir = repoDir(root);
-saveRuleBook(dir, '- Database access uses PDO with prepared statements.');
+writeRuleFile(root, '.devora/rules/global.md', renderRuleFile('Global rules', ['**'],
+  [{ name: 'prepared-statements', rule: 'Database access uses PDO with prepared statements.' }]));
 savePolicy(dir, { allow: [], env: {}, secrets: [] });
 
 const config = loadConfig();

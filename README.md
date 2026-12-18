@@ -29,9 +29,25 @@ devora                 start a chat
 devora resume [id]     continue a session
 devora sessions        list sessions
 devora index           update the search index
-devora rules           show or create the rule book (--regenerate)
+devora rules init      draft starter rule files
+devora rules list      show which rules apply (optionally: list <files>)
 devora vault set|list|remove
 ```
+
+### Rules
+
+Rules are Markdown files in the target repo: `.devora/rules/global.md` and one per module (a direct subfolder of `app/` or `src/`). Each states its paths, and each `##` heading is one rule:
+
+```
+---
+paths:
+  - "app/Billing/**"
+---
+## no-float-money
+Money is stored and calculated as integer cents, never as float.
+```
+
+The global file always applies; a module file applies when a touched file matches. The Reviewer reports broken rules by name. Agents cannot edit `.devora/`.
 
 Settings such as the budget are in `~/.devora/config.json`.
 

@@ -53,7 +53,7 @@ devora-ai/
     agents/         agent definitions, output schemas, SDK runner
     harness/        tools, policy hook, command runner, git, change tracking, redaction
     rag/            index and search, PHP chunking, embeddings
-    rulebook/       load and save
+    rulebook/       load, match and write rules
     vault/          keyring access
     store/          SQLite schema and queries
     config.ts       settings and data paths
@@ -71,7 +71,6 @@ Data lives outside your repos:
   claude/                  SDK transcripts (CLAUDE_CONFIG_DIR)
   repos/<repo-id>/
     index.db               RAG index
-    rulebook.md
     commands.json          approved commands for this repo
     lock                   the one session allowed to edit and run
   sessions/<session-id>/
@@ -91,7 +90,7 @@ Data lives outside your repos:
 | QA | sonnet-5-5 | Edge cases and the whole workflow | Plan, diff, ReviewReport | QAReport | Read, `search_code`, `run_command`, `write_temp_test` |
 | Indexer | haiku-5-5 | Summaries for the index | Code chunks | Summaries | none |
 
-Every agent also receives the repo's rule book and, if present, its `CLAUDE.md`. Full model IDs are `claude-<name>`.
+Every agent except the Indexer also receives the applicable rules (section 9) and, if present, the repo's `CLAUDE.md`. Full model IDs are `claude-<name>`.
 
 - **Reviewer** cannot edit or run anything. Its high-traffic check is by reading code: N+1 queries, missing indexes, unbounded queries, caching, locking and race conditions.
 - **QA** writes temporary tests only in `tests/_devora/`, which the harness removes afterward. Tests worth keeping are reported and added by the Developer, so they get reviewed.
@@ -107,7 +106,7 @@ All handoffs pass through the orchestrator and are saved. Agents share no conver
 | Analyzer → CORTEX | `Analysis {explanation, cause, options[], recommendation, risks[]}` |
 | CORTEX → you → Developer | `Plan {explanation, steps[], files[], agents[], testPlan, risks[]}` |
 | Developer → Reviewer | `ChangeReport {filesChanged[], summary, commandsRun[]}` plus the real diff |
-| Reviewer → Developer or QA | `ReviewReport {verdict, findings[{severity, file, line, problem, fix}]}` |
+| Reviewer → Developer or QA | `ReviewReport {verdict, findings[{severity, file, line, problem, fix, rule}]}` |
 | QA → Developer or CORTEX | `QAReport {verdict, cases[{name, steps, expected, actual, pass}], notRun[]}` |
 | CORTEX → you | `Summary {done, notDone, openFindings[], commitMessage, prText}` |
 
@@ -131,7 +130,7 @@ Rules:
 
 - Read and write only inside the current repo.
 - Secret files (`.env*`, keys, certificates, credential configs) are blocked for reading, searching and indexing.
-- `.git/` is never writable.
+- `.git/` and `.devora/` are never writable by agents.
 - Before the first edit of a file, a copy goes to `baseline/`.
 
 ### Commands
@@ -162,7 +161,7 @@ No agent can write to git. The orchestrator commits, pushes and opens PRs, each 
 
 | # | When | You see |
 |---|---|---|
-| 1 | Rule book first generated, or a change proposed | Full text or diff |
+| 1 | Rule files first drafted, or a new rule proposed | Full text of the files or the rule |
 | 2 | Repo command list and test environment first set, or changed | Commands, database, variables |
 | 3 | Plan ready | Explanation, steps, files, agents, risks |
 | 4 | Command not on the list | Exact command and reason |
@@ -183,10 +182,13 @@ Every answer is written to the audit log. There is no "approve everything" optio
 - `vendor/`, `node_modules/`, ignored files and secret files are skipped.
 - Indexed text is only a pointer. Agents read the live file before relying on it.
 
-**Rule book, one per repo**
-- Generated on first run from the repo: framework, structure, naming, patterns, test setup, `CLAUDE.md`.
-- Each rule cites the file it came from. Inconsistent patterns are listed as questions.
-- You review the draft once. Devora changes it later only with your approval. You can edit it directly.
+**Rule book, in the target repo**
+- `.devora/rules/global.md` plus one file per module (a direct subfolder of `app/` or `src/`). No RAG: files are read directly and `.devora/` is not indexed.
+- Each file states its `paths` in front matter; each `##` heading is a named rule.
+- The global file always applies. A module file applies when a file being touched matches: the context files while planning, then the planned and really changed files.
+- Rules are read once per task, so changes made during a task apply to the next one.
+- The Reviewer reports each broken rule by name, and a broken rule goes back to the Developer.
+- `devora rules init` has an agent draft the missing files, written after your approval. A rule proposed after a task is added to `global.md`, also only with your approval.
 
 ## 10. Vault
 
@@ -209,7 +211,8 @@ devora resume [id]     continue a session
 devora sessions        list sessions
 devora login|logout    use your Claude account (login --api-key to switch back)
 devora index           update the index
-devora rules           view or regenerate the rule book
+devora rules init      draft starter rule files
+devora rules list      show which rules apply
 devora vault set|list|remove
 devora doctor          check sign-in, Ollama, gh, keyring
 ```

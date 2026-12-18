@@ -8,7 +8,7 @@ import { savePolicy } from '../src/harness/commands.js';
 import type { Deps } from '../src/orchestrator/context.js';
 import { runTask } from '../src/orchestrator/pipeline.js';
 import { RepoIndex } from '../src/rag/index.js';
-import { saveRuleBook } from '../src/rulebook/index.js';
+import { renderRuleFile, writeRuleFile } from '../src/rulebook/index.js';
 import { Store } from '../src/store/db.js';
 import { fakeUi, gitIn, temp, tempRepo, write } from './helpers.js';
 
@@ -43,7 +43,9 @@ function fakeAgents(root: string, overrides: { qa?: object[]; cost?: number } = 
 function setup(yes: RegExp[], choices: string[], qa?: object[], cost?: number) {
   const root = tempRepo({ 'src/a.php': '<?php\n' });
   const dir = repoDir(root);
-  saveRuleBook(dir, '- rule');
+  writeRuleFile(root, '.devora/rules/global.md', renderRuleFile('Global', ['**'], [{ name: 'a-rule', rule: 'r' }]));
+  gitIn(root, 'add', '-A');
+  gitIn(root, 'commit', '-qm', 'rules');
   savePolicy(dir, { allow: [], env: {}, secrets: [] });
   const { ui, asked } = fakeUi(yes, choices);
   const { run, calls } = fakeAgents(root, { qa, cost });
@@ -69,7 +71,7 @@ test('approved plan runs the agents; a refused commit leaves history alone', asy
   const t = setup([], ['approve']);
   await runTask(t.deps, t.session, 'fix it');
   assert.deepEqual(t.calls.filter((c) => ['developer', 'reviewer', 'qa'].includes(c)), ['developer', 'reviewer', 'qa']);
-  assert.equal(commits(t.root), 1);
+  assert.equal(commits(t.root), 2);
   assert.ok(t.asked.some((q) => /Commit these/.test(q)));
   assert.ok(!t.asked.some((q) => /Push/.test(q)));
   assert.equal(existsSync(path.join(t.deps.repoDir, 'lock')), false);
@@ -79,7 +81,7 @@ test('an approved commit contains only the task\'s files, and push is asked sepa
   const t = setup([/Commit these/], ['approve']);
   write(t.root, 'user.txt', 'mine\n');
   await runTask(t.deps, t.session, 'fix it');
-  assert.equal(commits(t.root), 2);
+  assert.equal(commits(t.root), 3);
   assert.equal(gitIn(t.root, 'show', '--name-only', '--format=').trim(), 'src/a.php');
   assert.ok(t.asked.some((q) => /Push main/.test(q)));
 });
@@ -89,7 +91,7 @@ test('a QA failure sends the work back at most three times', async () => {
   const t = setup([], ['approve'], [fail, fail, fail, fail]);
   await runTask(t.deps, t.session, 'fix it');
   assert.equal(t.calls.filter((c) => c === 'developer').length, 4);
-  assert.equal(commits(t.root), 1);
+  assert.equal(commits(t.root), 2);
 });
 
 test('reaching the budget asks, and refusing stops the task', async () => {

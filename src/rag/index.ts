@@ -18,7 +18,7 @@ export interface Hit {
   summary: string;
 }
 
-const SKIP = /(^|\/)(vendor|node_modules|dist|build|\.git|storage\/framework|tests\/_devora)\//;
+const SKIP = /(^|\/)(\.devora|vendor|node_modules|dist|build|\.git|storage\/framework|tests\/_devora)\//;
 const BINARY = /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|woff2?|ttf|eot|mp[34]|sqlite|phar|lock|min\.(js|css)|map)$/i;
 
 /** Files that may be read, searched and indexed. */

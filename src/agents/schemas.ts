@@ -49,6 +49,7 @@ export const ReviewReport = z.object({
     line: z.number().int(),
     problem: z.string(),
     fix: z.string(),
+    rule: z.string().nullable().describe('Exact name of the broken rule, or null'),
   })),
 });
 
@@ -65,10 +66,16 @@ export const Summary = z.object({
   commitMessage: z.string(),
   prTitle: z.string(),
   prBody: z.string(),
-  ruleProposal: z.string().nullable().describe('A rule to add to the rule book, or null'),
+  ruleProposal: z.object({ name: z.string(), rule: z.string() }).nullable()
+    .describe('A rule to add to the global rules, with a short kebab-case name, or null'),
 });
 
-export const RuleBook = z.object({ markdown: z.string(), questions: z.array(z.string()) });
+const Rules = z.array(z.object({ name: z.string(), rule: z.string() }));
+export const RuleDraft = z.object({
+  global: Rules,
+  modules: z.array(z.object({ folder: z.string(), rules: Rules })),
+  questions: z.array(z.string()),
+});
 export const Summaries = z.object({ summaries: z.array(z.string()) });
 
 export type Triage = z.infer<typeof Triage>;

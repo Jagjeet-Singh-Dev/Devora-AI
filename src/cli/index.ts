@@ -5,13 +5,13 @@ import { Command } from 'commander';
 import { accountLogin, accountLogout, signedIn } from '../agents/account.js';
 import { sdkRunner } from '../agents/runner.js';
 import { loadConfig, repoDir, repoId, saveConfig } from '../config.js';
-import { repoRoot } from '../harness/git.js';
+import { dirtyFiles, repoRoot } from '../harness/git.js';
 import { Task, type Deps } from '../orchestrator/context.js';
 import { runTask } from '../orchestrator/pipeline.js';
-import { ensureRuleBook, refreshIndex } from '../orchestrator/setup.js';
+import { initRules, refreshIndex } from '../orchestrator/setup.js';
 import { ollamaEmbedder } from '../rag/embed.js';
 import { RepoIndex } from '../rag/index.js';
-import { loadRuleBook } from '../rulebook/index.js';
+import { applicableRules, loadRules } from '../rulebook/index.js';
 import { Store, type Session } from '../store/db.js';
 import { API_KEY, apiKey, getSecret, removeSecret, setSecret } from '../vault/index.js';
 import { doctor } from './doctor.js';
@@ -98,13 +98,23 @@ program.command('index').description('update the index of this repo').action(asy
   await refreshIndex(maintenance(deps));
 });
 
-program.command('rules').description('show or create the rule book')
-  .option('--regenerate', 'write a new draft').action(async (options: { regenerate?: boolean }) => {
-    const deps = openRepo();
-    const current = loadRuleBook(deps.repoDir);
-    if (current !== undefined && !options.regenerate) return console.log(current);
-    // A new draft replaces the old one only after approval.
-    await ensureRuleBook(maintenance(deps), { regenerate: true });
+const rules = program.command('rules').description("the repo's rules in .devora/rules/");
+rules.command('init').description('draft the missing rule files').action(async () => {
+  await initRules(maintenance(openRepo()));
+});
+// No sign-in or index is needed to list rules.
+rules.command('list [files...]').description('show what applies to these files, or to your uncommitted changes')
+  .action((files: string[]) => {
+    const root = repoRoot(process.cwd());
+    const all = loadRules(root);
+    if (!all.length) return console.log('No rules. Create them with: devora rules init');
+    const targets = files.length ? files.map((file) => path.resolve(file)) : dirtyFiles(root);
+    const applies = new Set(applicableRules(root, all, targets));
+    for (const rule of all) {
+      console.log(`${applies.has(rule) ? '*' : ' '} ${rule.file}  [${rule.paths.join(', ') || 'no paths'}]`);
+      for (const name of rule.rules) console.log(`      ${name}`);
+    }
+    console.log(`\n* applies to ${files.length ? files.join(', ') : `${targets.length} uncommitted file(s)`}`);
   });
 
 const vault = program.command('vault').description('secrets in the OS keyring');

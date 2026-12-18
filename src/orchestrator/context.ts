@@ -7,7 +7,7 @@ import { Summaries } from '../agents/schemas.js';
 import { ensureDir, sessionDir, type Config } from '../config.js';
 import type { Embedder } from '../rag/embed.js';
 import type { RepoIndex, Summarizer } from '../rag/index.js';
-import { guidance } from '../rulebook/index.js';
+import { applicableRules, guidance, loadRules, type RuleFile } from '../rulebook/index.js';
 import type { Session, Store } from '../store/db.js';
 import type { Ui } from '../ui.js';
 
@@ -41,9 +41,18 @@ export class Task {
   readonly budget: Budget;
   private step = 0;
   private tokens = 0;
+  /** Read once, so a change made while the task runs cannot relax them. */
+  readonly rules: RuleFile[];
+  /** Files being touched; they decide which module rules the agents get. */
+  touched: string[] = [];
 
   constructor(readonly deps: Deps, readonly session: Session, readonly id: string) {
     this.budget = new Budget(deps.config.budgetUsd);
+    this.rules = loadRules(deps.root);
+  }
+
+  applicable(): RuleFile[] {
+    return applicableRules(this.deps.root, this.rules, this.touched);
   }
 
   save(name: string, data: unknown): void {
@@ -88,7 +97,7 @@ export class Task {
     try {
       const result = await this.deps.run({
         ...extras, agent, schema, prompt,
-        guidance: guidance(this.deps.root, this.deps.repoDir),
+        guidance: guidance(this.deps.root, this.applicable()),
         budgetUsd: this.budget.remaining,
         resume: resumed ?? undefined,
       });
