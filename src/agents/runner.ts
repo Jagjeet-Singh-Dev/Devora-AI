@@ -1,7 +1,6 @@
-import path from 'node:path';
 import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import { devoraHome, type Config } from '../config.js';
+import { claudeDir, type Config } from '../config.js';
 import { policyHook } from '../harness/policy.js';
 import { toolServer, type ToolContext } from '../harness/tools.js';
 import { AGENTS, systemPrompt, type AgentName } from './definitions.js';
@@ -32,19 +31,20 @@ export class AgentFailed extends Error {
 
 export type RunAgent = <T>(call: AgentCall<T>) => Promise<AgentResult<T>>;
 
-export function agentOptions<T>(config: Config, root: string, key: string, call: AgentCall<T>): Options {
+/** `key` is absent when the user is signed in with a Claude account. */
+export function agentOptions<T>(config: Config, root: string, key: string | undefined, call: AgentCall<T>): Options {
   const spec = AGENTS[call.agent];
   const names = call.tools ? spec.tools : [];
   const allowed = [...spec.builtins, ...names.map((name) => `mcp__devora__${name}`)];
   const { $schema, ...schema } = z.toJSONSchema(call.schema) as Record<string, unknown>;
 
   const env: Record<string, string> = {
-    ANTHROPIC_API_KEY: key,
-    CLAUDE_CONFIG_DIR: path.join(devoraHome(), 'claude'),
+    CLAUDE_CONFIG_DIR: claudeDir(),
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     // Command approvals wait for the user inside a tool call.
     MCP_TOOL_TIMEOUT: String(60 * 60_000),
   };
+  if (key) env.ANTHROPIC_API_KEY = key;
   for (const name of ['PATH', 'HOME', 'LANG', 'TERM', 'USER', 'HTTPS_PROXY', 'NO_PROXY']) {
     const value = process.env[name];
     if (value) env[name] = value;
@@ -71,7 +71,7 @@ export function agentOptions<T>(config: Config, root: string, key: string, call:
   };
 }
 
-export const sdkRunner = (config: Config, root: string, key: string): RunAgent => async <T>(call: AgentCall<T>) => {
+export const sdkRunner = (config: Config, root: string, key: string | undefined): RunAgent => async <T>(call: AgentCall<T>) => {
   let cost = 0;
   let sessionId: string | undefined;
   let output: unknown;

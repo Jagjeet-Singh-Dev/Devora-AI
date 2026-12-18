@@ -12,9 +12,13 @@ npm run build
 npm link                      # puts `devora` on your PATH
 ollama pull nomic-embed-text
 gh auth login
-devora vault set ANTHROPIC_API_KEY --global
+devora login                  # your Claude account
 devora doctor
 ```
+
+To use an API key instead: `devora login --api-key`, then `devora vault set ANTHROPIC_API_KEY --global`.
+
+The Claude account option is for your own personal use. Anthropic recommends API keys for Agent SDK projects, and anyone else using Devora needs their own.
 
 ## Use
 

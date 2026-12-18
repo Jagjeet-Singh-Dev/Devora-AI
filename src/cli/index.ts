@@ -2,8 +2,9 @@
 import path from 'node:path';
 import { password } from '@clack/prompts';
 import { Command } from 'commander';
+import { accountLogin, accountLogout, signedIn } from '../agents/account.js';
 import { sdkRunner } from '../agents/runner.js';
-import { loadConfig, repoDir, repoId } from '../config.js';
+import { loadConfig, repoDir, repoId, saveConfig } from '../config.js';
 import { repoRoot } from '../harness/git.js';
 import { Task, type Deps } from '../orchestrator/context.js';
 import { runTask } from '../orchestrator/pipeline.js';
@@ -21,8 +22,10 @@ const store = new Store();
 
 function openRepo(): Deps {
   const root = repoRoot(process.cwd());
-  const key = apiKey();
-  if (!key) throw new Error(`No API key. Run: devora vault set ${API_KEY} --global`);
+  const account = config.auth === 'account';
+  const key = account ? undefined : apiKey();
+  if (account && !signedIn()) throw new Error('Not signed in. Run: devora login');
+  if (!account && !key) throw new Error(`No API key. Run: devora login, or devora vault set ${API_KEY} --global`);
   const dir = repoDir(root);
   return {
     config, store, ui, root, repoDir: dir, repoId: repoId(root),
@@ -61,6 +64,22 @@ const program = new Command('devora').description('Local AI software development
 program.action(async () => {
   const deps = openRepo();
   await chat(deps, store.createSession(deps.root));
+});
+
+program.command('login').description('sign in with your Claude account and use it')
+  .option('--api-key', 'switch back to the API key').action((options: { apiKey?: boolean }) => {
+    if (options.apiKey) {
+      saveConfig({ auth: 'api-key' });
+      return console.log(`Using the API key. Set it with: devora vault set ${API_KEY} --global`);
+    }
+    if (!signedIn()) accountLogin();
+    saveConfig({ auth: 'account' });
+    console.log('Using your Claude account. Usage counts against your plan; dollar costs shown are estimates.');
+  });
+
+program.command('logout').description('sign out of the Claude account').action(() => {
+  accountLogout();
+  saveConfig({ auth: 'api-key' });
 });
 
 program.command('resume [id]').description('continue a session').action(async (id?: string) => {

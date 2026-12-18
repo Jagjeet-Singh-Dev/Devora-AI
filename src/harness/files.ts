@@ -3,7 +3,7 @@ import path from 'node:path';
 
 const SECRET_NAMES = [
   /^\.env/i, /\.(pem|key|p12|pfx|keystore|jks)$/i, /^id_(rsa|dsa|ecdsa|ed25519)/i,
-  /^auth\.json$/i, /^credentials(\.|$)/i, /^secrets?\.(json|ya?ml|php|ini|toml)$/i,
+  /^auth\.json$/i, /^\.credentials\.json$/i, /^credentials(\.|$)/i, /^secrets?\.(json|ya?ml|php|ini|toml)$/i,
   /^wp-config\.php$/i, /^\.(npmrc|netrc|htpasswd|pgpass)$/i,
 ];
 

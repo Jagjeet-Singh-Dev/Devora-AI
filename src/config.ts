@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 export interface Config {
+  /** 'account' uses a Claude subscription signed in with `devora login`. */
+  auth: 'api-key' | 'account';
   models: { opus: string; sonnet: string; haiku: string };
   budgetUsd: number;
   indexBudgetUsd: number;
@@ -14,6 +16,7 @@ export interface Config {
 }
 
 const DEFAULTS: Config = {
+  auth: 'api-key',
   models: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', haiku: 'claude-haiku-5-5' },
   budgetUsd: 5,
   indexBudgetUsd: 5,
@@ -41,3 +44,11 @@ export const repoId = (root: string) =>
 
 export const repoDir = (root: string) => ensureDir(path.join(devoraHome(), 'repos', repoId(root)));
 export const sessionDir = (id: string) => ensureDir(path.join(devoraHome(), 'sessions', id));
+
+/** Where the SDK keeps transcripts and, after `devora login`, the account sign-in. */
+export const claudeDir = () => path.join(devoraHome(), 'claude');
+
+export function saveConfig(changes: Partial<Config>): void {
+  const config = { ...loadConfig(), ...changes };
+  writeFileSync(path.join(devoraHome(), 'config.json'), JSON.stringify(config, null, 2));
+}

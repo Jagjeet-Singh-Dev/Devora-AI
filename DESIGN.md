@@ -191,6 +191,8 @@ Every answer is written to the audit log. There is no "approve everything" optio
 ## 10. Vault
 
 - The OS keyring holds the Anthropic API key and per-repo app or database secrets. `gh` keeps its own login.
+- Sign-in is either the API key (default) or your own Claude account (`devora login`). The account sign-in runs in Anthropic's own flow through the unmodified Claude Code program, which stores its token under `~/.devora/claude`. Commands running on your machine could read that file.
+- With an account, usage counts against your plan limits and dollar budgets are estimates only. It is for your personal use: anyone else needs their own API key.
 - Agents see secret names, never values.
 - The API key goes only to the SDK process, never to `run_command`.
 
@@ -205,10 +207,11 @@ Every answer is written to the audit log. There is no "approve everything" optio
 devora                 start a chat in the current repo
 devora resume [id]     continue a session
 devora sessions        list sessions
+devora login|logout    use your Claude account (login --api-key to switch back)
 devora index           update the index
 devora rules           view or regenerate the rule book
 devora vault set|list|remove
-devora doctor          check API key, Ollama, gh, keyring
+devora doctor          check sign-in, Ollama, gh, keyring
 ```
 
 ## 12. Stored data

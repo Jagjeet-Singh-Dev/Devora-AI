@@ -50,6 +50,15 @@ test('every agent runs locked down', () => {
   assert.equal(options.strictMcpConfig, true);
 });
 
+test('account sign-in passes no API key to the SDK', () => {
+  process.env.ANTHROPIC_API_KEY = 'from-shell';
+  const call = { agent: 'reviewer' as const, prompt: '', schema: Triage, guidance: '', budgetUsd: 1 };
+  const root = tempRepo();
+  assert.equal(agentOptions(loadConfig(), root, undefined, call).env!.ANTHROPIC_API_KEY, undefined);
+  assert.equal(agentOptions(loadConfig(), root, 'key', call).env!.ANTHROPIC_API_KEY, 'key');
+  delete process.env.ANTHROPIC_API_KEY;
+});
+
 function commandContext(root: string, yes: boolean, secrets: Record<string, string> = {}): CommandContext & { asked: string[] } {
   const { ui, asked } = fakeUi(yes ? [/Run it/] : []);
   return { root, ui, asked, secrets, policy: { allow: [['node', '-e']], env: { DB_DATABASE: 'app_test' }, secrets: [] }, audit: () => {} };
