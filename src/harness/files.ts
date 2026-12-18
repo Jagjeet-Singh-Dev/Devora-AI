@@ -1,0 +1,30 @@
+import { existsSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+
+const SECRET_NAMES = [
+  /^\.env/i, /\.(pem|key|p12|pfx|keystore|jks)$/i, /^id_(rsa|dsa|ecdsa|ed25519)/i,
+  /^auth\.json$/i, /^credentials(\.|$)/i, /^secrets?\.(json|ya?ml|php|ini|toml)$/i,
+  /^wp-config\.php$/i, /^\.(npmrc|netrc|htpasswd|pgpass)$/i,
+];
+
+export const isSecretPath = (file: string) => SECRET_NAMES.some((re) => re.test(path.basename(file)));
+
+/** Follows symlinks on the part of the path that exists, so links cannot escape. */
+function realpath(target: string): string {
+  if (existsSync(target)) return realpathSync(target);
+  const parent = path.dirname(target);
+  return parent === target ? target : path.join(realpath(parent), path.basename(target));
+}
+
+/** Returns the repo-relative path, or throws with the reason it is not allowed. */
+export function checkPath(root: string, file: string, mode: 'read' | 'write'): string {
+  const absolute = path.resolve(root, file);
+  const real = realpath(absolute);
+  const relative = path.relative(realpathSync(root), real);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error(`${file} is outside the repository`);
+  }
+  if (isSecretPath(real) || isSecretPath(absolute)) throw new Error(`${file} is a secret file and is blocked`);
+  if (mode === 'write' && relative.split(path.sep).includes('.git')) throw new Error('.git is never writable');
+  return relative;
+}

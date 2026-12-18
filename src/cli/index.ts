@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { password } from '@clack/prompts';
+import { Command } from 'commander';
+import { sdkRunner } from '../agents/runner.js';
+import { loadConfig, repoDir, repoId } from '../config.js';
+import { repoRoot } from '../harness/git.js';
+import { Task, type Deps } from '../orchestrator/context.js';
+import { runTask } from '../orchestrator/pipeline.js';
+import { ensureRuleBook, refreshIndex } from '../orchestrator/setup.js';
+import { ollamaEmbedder } from '../rag/embed.js';
+import { RepoIndex } from '../rag/index.js';
+import { loadRuleBook } from '../rulebook/index.js';
+import { Store, type Session } from '../store/db.js';
+import { API_KEY, apiKey, getSecret, removeSecret, setSecret } from '../vault/index.js';
+import { doctor } from './doctor.js';
+import { terminalUi as ui } from './ui.js';
+
+const config = loadConfig();
+const store = new Store();
+
+function openRepo(): Deps {
+  const root = repoRoot(process.cwd());
+  const key = apiKey();
+  if (!key) throw new Error(`No API key. Run: devora vault set ${API_KEY} --global`);
+  const dir = repoDir(root);
+  return {
+    config, store, ui, root, repoDir: dir, repoId: repoId(root),
+    run: sdkRunner(config, root, key),
+    index: new RepoIndex(root, path.join(dir, 'index.db')),
+    embed: ollamaEmbedder(config),
+    secret: getSecret,
+  };
+}
+
+/** For commands outside a chat, so no empty session is stored. */
+const maintenance = (deps: Deps) =>
+  new Task(deps, { id: 'maintenance', repo: deps.root, title: '', cortexSession: null, cortexCost: 0, created: '' }, 'maintenance');
+
+async function chat(deps: Deps, session: Session): Promise<void> {
+  ui.info(`Session ${session.id} in ${deps.root}. Type a task, or "exit".`);
+  for (;;) {
+    let request: string;
+    try {
+      request = await ui.text('Task');
+    } catch {
+      return;
+    }
+    if (request === 'exit') return;
+    if (!request) continue;
+    try {
+      await runTask(deps, session, request);
+    } catch (error) {
+      ui.info(`Task failed: ${(error as Error).message}`);
+    }
+  }
+}
+
+const program = new Command('devora').description('Local AI software development agents');
+
+program.action(async () => {
+  const deps = openRepo();
+  await chat(deps, store.createSession(deps.root));
+});
+
+program.command('resume [id]').description('continue a session').action(async (id?: string) => {
+  const deps = openRepo();
+  const session = id ? store.session(id) : store.sessions(deps.root)[0];
+  if (!session || session.repo !== deps.root) throw new Error('No such session in this repository.');
+  await chat(deps, session);
+});
+
+program.command('sessions').description('list sessions').action(() => {
+  for (const s of store.sessions()) console.log(`${s.id}  ${s.created.slice(0, 16)}  ${s.repo}  ${s.title}`);
+});
+
+program.command('index').description('update the index of this repo').action(async () => {
+  const deps = openRepo();
+  await refreshIndex(maintenance(deps));
+});
+
+program.command('rules').description('show or create the rule book')
+  .option('--regenerate', 'write a new draft').action(async (options: { regenerate?: boolean }) => {
+    const deps = openRepo();
+    const current = loadRuleBook(deps.repoDir);
+    if (current !== undefined && !options.regenerate) return console.log(current);
+    // A new draft replaces the old one only after approval.
+    await ensureRuleBook(maintenance(deps), { regenerate: true });
+  });
+
+const vault = program.command('vault').description('secrets in the OS keyring');
+const scopeOf = (global?: boolean) => (global ? 'global' : repoId(repoRoot(process.cwd())));
+
+vault.command('set <name>').option('--global', 'not tied to this repo').action(async (name: string, o: { global?: boolean }) => {
+  const value = await password({ message: `Value of ${name}` });
+  if (typeof value !== 'string' || !value) return;
+  const scope = scopeOf(o.global);
+  setSecret(scope, name, value);
+  store.addSecretName(scope, name);
+  ui.info(`Saved ${name}. To pass it to commands, add its name to "secrets" in this repo's commands.json.`);
+});
+vault.command('list').option('--global').action((o: { global?: boolean }) => {
+  console.log(store.secretNames(scopeOf(o.global)).join('\n') || '(none)');
+});
+vault.command('remove <name>').option('--global').action((name: string, o: { global?: boolean }) => {
+  const scope = scopeOf(o.global);
+  removeSecret(scope, name);
+  store.removeSecretName(scope, name);
+});
+
+program.command('doctor').description('check prerequisites').action(async () => {
+  if (!(await doctor(config))) process.exitCode = 1;
+});
+
+program.parseAsync().catch((error: Error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

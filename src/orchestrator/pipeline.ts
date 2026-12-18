@@ -1,0 +1,270 @@
+import path from 'node:path';
+import {
+  Analysis, ChangeReport, ContextPack, Plan, QAReport, ReviewReport, Summary, Triage, type StepName,
+} from '../agents/schemas.js';
+import { sessionDir } from '../config.js';
+import { ChangeTracker } from '../harness/changes.js';
+import { type CommandContext } from '../harness/commands.js';
+import { isSecretPath } from '../harness/files.js';
+import * as git from '../harness/git.js';
+import { removeTempTests, type ToolContext } from '../harness/tools.js';
+import { loadRuleBook, saveRuleBook } from '../rulebook/index.js';
+import type { Session } from '../store/db.js';
+import { Stopped, Task, type Deps } from './context.js';
+import { acquireLock } from './lock.js';
+import { clearLeftoverTests, ensureCommands, ensureRuleBook, refreshIndex, toolContext } from './setup.js';
+
+const json = (label: string, data: unknown) => `## ${label}\n${JSON.stringify(data, null, 2)}`;
+const list = (title: string, items: string[]) => (items.length ? `${title}:\n${items.map((i) => `- ${i}`).join('\n')}` : '');
+const DIFF_LIMIT = 150_000;
+
+export async function runTask(deps: Deps, session: Session, request: string): Promise<void> {
+  const branch = git.currentBranch(deps.root);
+  const task = new Task(deps, session, deps.store.createTask(session.id, branch, request));
+  if (!session.title) {
+    session.title = request.slice(0, 60);
+    deps.store.saveSession(session);
+  }
+  let state = 'failed';
+  try {
+    await refreshIndex(task);
+    await ensureRuleBook(task);
+    state = await pipeline(task, request, branch);
+  } catch (error) {
+    if (!(error instanceof Stopped)) throw error;
+    state = 'stopped';
+    deps.ui.info(`Stopped. ${error.message}`);
+  } finally {
+    deps.store.updateTask(task.id, state, task.budget.spent);
+    deps.ui.info(`Estimated cost: $${task.budget.spent.toFixed(2)}`);
+  }
+}
+
+async function askAll(task: Task, questions: string[]): Promise<string> {
+  let answers = '';
+  for (const question of questions) answers += `\nQ: ${question}\nA: ${await task.deps.ui.text(question)}`;
+  return answers;
+}
+
+/** Triage, context, analysis and a plan the user approves. */
+async function makePlan(task: Task, request: string) {
+  const tools = toolContext(task.deps);
+  let brief = `## Request\n${request}`;
+  let triage = await task.call('cortex', Triage, `${brief}\n\nTriage this request.`, { tools });
+  if (triage.questions.length) {
+    brief += `\n${await askAll(task, triage.questions)}`;
+    triage = await task.call('cortex', Triage, `${brief}\n\nTriage again with these answers.`, { tools });
+  }
+
+  let context: ContextPack | undefined;
+  if (triage.path.includes('context')) {
+    context = await task.call('context', ContextPack, `${brief}\n\n${json('Triage', triage)}`, { tools });
+    const blocking = context.unknowns.filter((u) => u.blocking).map((u) => u.question);
+    if (blocking.length) brief += `\n${await askAll(task, blocking)}`;
+  }
+  let analysis: Analysis | undefined;
+  if (triage.path.includes('analyzer')) {
+    analysis = await task.call('analyzer', Analysis, `${brief}\n\n${json('Context', context ?? {})}`, { tools });
+  }
+
+  let feedback = '';
+  for (;;) {
+    const plan = await task.call('cortex', Plan, [
+      brief, json('Triage', triage), json('Context', context ?? {}), json('Analysis', analysis ?? {}), feedback,
+      'Write the plan. "agents" lists only the agents that still need to run after approval, plus any already used.',
+    ].join('\n\n'), { tools });
+    showPlan(task, plan, analysis);
+    const choice = await task.deps.ui.select('Approve this plan?', [
+      { value: 'approve', label: 'Approve' },
+      { value: 'change', label: 'Ask for changes' },
+      { value: 'cancel', label: 'Cancel' },
+    ]);
+    task.deps.store.audit(task.session.id, 'plan', plan.steps.join('; '), choice);
+    if (choice === 'cancel') throw new Stopped('Plan not approved.');
+    if (choice === 'approve') return { plan, context, brief };
+    feedback = `## The user wants this changed\n${await task.deps.ui.text('What should change?')}`;
+  }
+}
+
+function showPlan(task: Task, plan: Plan, analysis?: Analysis): void {
+  const all: StepName[] = ['context', 'analyzer', 'developer', 'reviewer', 'qa'];
+  task.deps.ui.show('Plan', [
+    plan.explanation,
+    analysis ? `Cause: ${analysis.cause}` : '',
+    list('Steps', plan.steps),
+    list('Files', plan.files),
+    list('Tests', plan.testPlan),
+    list('Risks', plan.risks),
+    `Agents: ${plan.agents.join(', ') || 'none'}`,
+    `Skipped: ${all.filter((a) => !plan.agents.includes(a)).join(', ') || 'none'}`,
+  ].filter(Boolean).join('\n\n'));
+}
+
+async function pipeline(task: Task, request: string, branch: string): Promise<string> {
+  const { deps } = task;
+  const { plan, context, brief } = await makePlan(task, request);
+  if (!plan.agents.some((a) => a === 'developer' || a === 'reviewer' || a === 'qa')) return 'answered';
+
+  let release = acquireLock(deps.repoDir, task.session.id);
+  while (!release) {
+    if (!(await deps.ui.confirm('Another session is editing or running code in this repo. Check again?'))) {
+      throw new Stopped('The repository is in use by another session.');
+    }
+    release = acquireLock(deps.repoDir, task.session.id);
+  }
+  let ownsTempTests = false;
+  try {
+    ownsTempTests = await clearLeftoverTests(task);
+    if (!ownsTempTests) throw new Stopped('Remove the folder and try again.');
+    return await build(task, branch, brief, plan, context);
+  } finally {
+    if (ownsTempTests) removeTempTests(deps.root);
+    release();
+  }
+}
+
+/** Developer, Reviewer and QA with a limited number of fix rounds, then commit, push and PR. */
+async function build(task: Task, branch: string, brief: string, approved: Plan, context?: ContextPack): Promise<string> {
+  const { deps } = task;
+  let plan = approved;
+  const tracker = new ChangeTracker(deps.root, path.join(sessionDir(task.session.id), 'baseline', task.id));
+  const develops = plan.agents.includes('developer');
+  const tools: ToolContext = toolContext(deps);
+
+  if (plan.agents.includes('developer') || plan.agents.includes('qa')) {
+    const policy = await ensureCommands(task);
+    if (policy) tools.commands = commandContext(task, policy);
+  }
+
+  const guard = () => {
+    if (tools.fatal) throw new Stopped(tools.fatal.message);
+    if (git.currentBranch(deps.root) !== branch) throw new Stopped(`The branch changed from ${branch}.`);
+  };
+  const diff = () => (develops ? tracker.diff() : git.gitRead(deps.root, 'diff')).slice(0, DIFF_LIMIT);
+
+  let findings = '';
+  let change: ChangeReport | undefined;
+  let review: ReviewReport | undefined;
+  let qa: QAReport | undefined;
+  let rounds = 0;
+
+  for (;;) {
+    guard();
+    const base = [brief, json('Approved plan', plan)];
+    if (develops) {
+      change = await task.call('developer', ChangeReport, [...base, json('Context', context ?? {}), findings].join('\n\n'),
+        { tools, beforeWrite: (file) => tracker.snapshot(file) });
+      guard();
+      if (change.needsPlanChange) {
+        deps.ui.show('The plan needs to change', change.needsPlanChange);
+        const next = await task.call('cortex', Plan, `${json('Old plan', plan)}\n\nThe Developer says: ${change.needsPlanChange}\nRevise the plan.`,
+          { tools: toolContext(deps) });
+        showPlan(task, next);
+        if (!(await task.approve('plan', 'Approve the revised plan?'))) throw new Stopped('Revised plan not approved. Changes so far are still in your working tree.');
+        plan = next;
+        continue;
+      }
+      await refreshIndex(task);
+    }
+
+    const problems: string[] = [];
+    if (plan.agents.includes('reviewer')) {
+      review = await task.call('reviewer', ReviewReport, [...base, `## Diff\n${diff()}`].join('\n\n'), { tools: toolContext(deps) });
+      if (review.verdict === 'changes_requested') problems.push(json('Review findings to fix', review.findings));
+    }
+    if (!problems.length && plan.agents.includes('qa')) {
+      qa = await task.call('qa', QAReport, [...base, json('Review', review ?? {}), `## Diff\n${diff()}`].join('\n\n'), { tools });
+      removeTempTests(deps.root);
+      guard();
+      if (qa.verdict === 'fail') problems.push(json('Failed QA cases to fix', qa.cases.filter((c) => !c.pass)));
+    }
+
+    if (!problems.length) break;
+    findings = problems.join('\n\n');
+    deps.ui.show('Problems found', findings);
+    if (!develops) break;
+    if (rounds++ < deps.config.fixRounds) continue;
+
+    const choice = await deps.ui.select(`Still failing after ${deps.config.fixRounds} fix rounds.`, [
+      { value: 'continue', label: 'Try another round' },
+      { value: 'accept', label: 'Accept as is' },
+      { value: 'stop', label: 'Stop' },
+    ]);
+    deps.store.audit(task.session.id, 'fix-rounds', findings, choice);
+    if (choice === 'stop') throw new Stopped('Changes are still in your working tree.');
+    if (choice === 'accept') break;
+  }
+
+  const summary = await task.call('cortex', Summary, [
+    json('Plan', plan), json('Change report', change ?? {}), json('Review', review ?? {}), json('QA', qa ?? {}),
+    'Summarize honestly, including what was not done or not tested.',
+  ].join('\n\n'), { tools: toolContext(deps) });
+  deps.ui.show('Summary', [
+    list('Done', summary.done), list('Not done', summary.notDone),
+    list('Not tested', qa?.notRun ?? []), list('Open findings', summary.openFindings),
+  ].filter(Boolean).join('\n\n'));
+
+  if (summary.ruleProposal) {
+    deps.ui.show('Proposed rule', summary.ruleProposal);
+    if (await task.approve('rulebook', 'Add it to the rule book?')) {
+      saveRuleBook(deps.repoDir, `${loadRuleBook(deps.repoDir) ?? ''}\n- ${summary.ruleProposal}\n`);
+    }
+  }
+  guard();
+  return develops ? deliver(task, tracker, branch, plan, summary) : 'reviewed';
+}
+
+function commandContext(task: Task, policy: NonNullable<CommandContext['policy']>): CommandContext {
+  const { deps } = task;
+  const secrets: Record<string, string> = {};
+  for (const name of policy.secrets) {
+    const value = deps.secret(deps.repoId, name);
+    if (value) secrets[name] = value;
+  }
+  return {
+    root: deps.root, policy, secrets, ui: deps.ui,
+    audit: (detail, decision) => deps.store.audit(task.session.id, 'command', detail, decision),
+    log: (command, output) => task.save('command.log', `${command}\n${output}`),
+  };
+}
+
+/** Each of commit, push and pull request needs its own approval. */
+async function deliver(task: Task, tracker: ChangeTracker, branch: string, plan: Plan, summary: Summary): Promise<string> {
+  const { deps } = task;
+  const changed = tracker.changedFiles();
+  const skipped = changed.filter((f) => isSecretPath(f) || git.isIgnored(deps.root, f));
+  const files = changed.filter((f) => !skipped.includes(f));
+  if (!files.length) {
+    deps.ui.info('No files to commit.');
+    return 'done';
+  }
+  const mixed = files.filter((f) => tracker.dirtyAtStart.has(f));
+  const unplanned = files.filter((f) => !plan.files.includes(f));
+  deps.ui.show('Diff', tracker.diff());
+  deps.ui.show(`Commit to ${branch}`, [
+    summary.commitMessage,
+    list('Files', files),
+    list('WARNING, these had your own uncommitted edits, which would be committed too', mixed),
+    list('Changed but not in the plan', unplanned),
+    list('Changed but left out (secret or ignored)', skipped),
+    list('Open findings', summary.openFindings),
+  ].filter(Boolean).join('\n\n'));
+  if (!(await task.approve('commit', 'Commit these files?'))) {
+    deps.ui.info('Not committed. The changes are in your working tree.');
+    return 'uncommitted';
+  }
+  if (git.currentBranch(deps.root) !== branch) throw new Stopped(`The branch changed from ${branch}.`);
+  git.commit(deps.root, files, summary.commitMessage);
+
+  if (!(await task.approve('push', `Push ${branch} to ${git.remoteFor(deps.root, branch)}?`))) return 'committed';
+  try {
+    git.push(deps.root, branch);
+    deps.ui.show('Pull request', `${summary.prTitle}\n\n${summary.prBody}`);
+    if (!(await task.approve('pr', 'Open this pull request?'))) return 'pushed';
+    deps.ui.info(git.createPr(deps.root, summary.prTitle, summary.prBody));
+    return 'pr';
+  } catch (error) {
+    throw new Stopped(`The commit is in place, but: ${(error as Error).message}`);
+  }
+}
+
